@@ -1,0 +1,27 @@
+Hi Kobayashi,
+
+Thank you for explaining that the MongoDB collections and indexes are created during Central Web deployment.
+
+I have attached a PDF describing the current PPI Tracker edit-lock implementation. It includes the desktop and Central Web backend changes, the updated files, and the proposed lock endpoints. I have also attached a screenshot of the error encountered during local testing.
+
+The intended behavior is:
+- Edit in Cell: lock the selected cell before editing.
+- Edit Entity: lock the selected row before opening the dialog.
+- Multi-row edit: request locks for all selected rows together.
+- If another user already holds a conflicting lock, display a warning identifying the editor.
+- Release the lock when editing finishes, and use expiry as a fallback if the application closes unexpectedly.
+For an initial UI test, I used a temporary SQLite demo with two application windows on the same computer. The second window displayed a warning when the first window held a conflicting lock.
+
+I then started the updated Central Web backend locally and connected PPI Tracker to it. The lock request reached the backend, but MongoDB returned the following authorization error:
+Not authorized on central30 to update
+tracker_edit_lock_guard
+Because of this, I could not complete the MongoDB-backed test. The PDF also lists known items that still need review, including concurrent saves, bulk clear, and existing import and rollback operations.
+
+Could you please review the proposed approach and advise:
+1. How the backend service account should receive access to the new lock collections and indexes.
+2. Whether an isolated MongoDB test environment is available.
+3. Whether you would prefer separate draft PRs for the PPI Tracker client and Central Web backend at this stage.
+The implementation is still a draft and is not yet ready for deployment.
+
+Best regards,
+Sanjay
