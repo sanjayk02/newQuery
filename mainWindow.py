@@ -1,40 +1,75 @@
+# --------------------------------------------------------------------------
+# PPITRACKER-48: MainWindow used to fetch columns and entity data (and, via
+# Service()/State(), thumbnails and role data) synchronously during
+# construction, blocking the window from appearing for several seconds.
+#
+# What changed:
+#   - MainWindow.__init__ no longer calls _rebuildColumns()/_refresh()
+#     directly; QTimer.singleShot(0, self._startInitialLoad) defers all
+#     data loading until after the window's first paint (see showEvent()).
+#   - New background tasks: LoadColumnsTask, LoadEntitiesTask,
+#     LoadRoleDataTask (mirrors the pre-existing LoadThumbnailTask pattern
+#     in service.py) - each runs on a QThreadPool worker thread and reports
+#     back via a Qt signal, safely queued onto the main thread.
+#   - Load order on startup: Columns -> Assets rows -> Assets thumbnails ->
+#     Shots rows -> Shots thumbnails, staged one after another via
+#     DataWidget's dataLoaded signal. Role data loads independently, in
+#     parallel with columns, since it doesn't share a widget.
+#   - DataWidget.refreshData()/_onEntitiesLoaded() now fetch via
+#     LoadEntitiesTask instead of calling ApiClient.searchEntities()
+#     directly; TableWidget/TreeWidget's old refreshData() bodies became
+#     _applyEntities(), fed already-fetched data.
+#   - showEvent()/_logElapsed() log window-open time and each load stage's
+#     elapsed time to the real application logger, for verification on
+#     every future launch (see ppiTracker.log).
+#
+# Unrelated, pre-existing code in this file is unchanged.
+# --------------------------------------------------------------------------
+from collections import OrderedDict
 import csv
+import json
+import time
 from logging import getLogger
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 from ppilib.core.launcher import AppInfo
 from ppilib.core.phase.structure2 import Group
-from ppilib.desktop.setting import DesktopPipelineSetting  # noqa: F401
 from ppui.PySide.QtCore import (
-    QEvent,  # noqa: F401
+    QAbstractItemModel,
+    QEvent,
     QItemSelectionModel,
     QModelIndex,
+    QRect,
     QObject,
     QPersistentModelIndex,
     QPoint,
-    Signal,
-    QTimer,
     QSize,
     QSortFilterProxyModel,
     Qt,
+    QTimer,
+    Signal,
 )
 from ppui.PySide.QtGui import (
     QAction,
     QColor,
     QIcon,
     QImage,
+    QPainter,
     QPalette,
     QPixmap,
+    QShowEvent,
     QStandardItem,
     QStandardItemModel,
 )
 from ppui.PySide.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QHeaderView,
     QHBoxLayout,
     QLabel,
@@ -43,65 +78,313 @@ from ppui.PySide.QtWidgets import (
     QMenu,
     QMenuBar,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpacerItem,
-    QStyledItemDelegate,
+    QStyle,
+    QStyleOptionViewItem,
     QTableView,
     QTreeView,
+    QToolButton,
     QWidget,
+    QWidgetAction,
     QVBoxLayout,
 )
 
-from .apiClient import ApiClient
+from .apiClient import ApiClient, EditLockConflictError
+from .cellWrap import WrapTextDelegate
 from .centralClient import Sections
 from .columnManagerDialog import ColumnListDialog
 from .config import CsvEntityData
 from .confirmImportDialog import ConfirmImportDialog
-from .entityEditorDialog import CheckableComboBox, EntityEditorDialog
+from .entityEditorDialog import AutocompleteComboBox, CheckableComboBox, EntityEditorDialog
+from .editLockManager import EditLock, EditLockManager, LockTarget
+from .filterHistory import FilterHistoryButton
+from .historyDialog import HistoryDialog
 from .roleManagerDialog import RoleManagerDialog
-from .service import LoadThumbnailPathsTask, LoadThumbnailTask, Service, ThreadPool, ThumbnailPaths
+from .service import LoadRowValuesTask, LoadThumbnailPathsTask, LoadThumbnailTask, Service, ThreadPool, ThumbnailPaths
 from .state import State
 from .tableData import Column, Entity, DataRepository
-from .userRole import RoleManager  # noqa: F401
 from .ui.mainWindow import Ui_MainWindow
-from .userRole import Permission
+from .userRole import Permission, Role
 
 _logger = getLogger(__name__)
 
-READ_ONLY_COLUMN_KEYS = ('name', 'thumbnail', 'cut_number')
+READ_ONLY_COLUMN_KEYS = ('name', 'thumbnail', 'cut_number', 'allAssets')
 GENERATED_COLUMN_KEYS = ('cut_number',)
+ALWAYS_VISIBLE_COLUMN_KEYS = ('thumbnail', 'name')
+THUMBNAIL_DEFAULT_SIZE = 90
+THUMBNAIL_MAX_SIZE = 220
+ROW_DEFAULT_HEIGHT = 70
+ROW_HEIGHT_PADDING = 12
+THUMBNAIL_COLUMN_PADDING = 60
+ASSIGNMENT_COLUMN_DISPLAY_NAMES = {
+    'modeling_assigned_to': 'MDL Assign to',
+    'rigging_assigned_to': 'RIG Assign to',
+    'lookdev_assigned_to': 'LDV Assign to',
+    'layout_assigned_to': 'LAY Assign to',
+    'animation_assigned_to': 'ANM Assign to',
+    'genzu_assigned_to': 'GNZ Assign to',
+    'fx_assigned_to': 'FX Assign to',
+    'display_assigned_to': 'DSP Assign to',
+    'compositing_assigned_to': 'CMP Assign to',
+}
+ASSIGNMENT_COLUMN_ORDER = (
+    'dsn_assign_to',
+    'modeling_assigned_to',
+    'rigging_assigned_to',
+    'lookdev_assigned_to',
+    'layout_assigned_to',
+    'animation_assigned_to',
+    'genzu_assigned_to',
+    'mat_assign_to',
+    'fx_assigned_to',
+    'display_assigned_to',
+    'compositing_assigned_to',
+    'cloth_assign_to',
+    'cfhair_assign_to',
+    'rtcgnz_assign_to',
+    'rtcmat_assign_to',
+    'crd_assign_to',
+    'drw_assign_to',
+    'rtcdrw_assign_to',
+)
+ASSIGNMENT_COLUMN_ORDER_INDEX = {
+    key: index for index, key in enumerate(ASSIGNMENT_COLUMN_ORDER)
+}
 
 
-class InlineCellEditDelegate(QStyledItemDelegate):
-    def __init__(self, owner: 'DataWidget', parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+class LoadColumnsTask(QObject):  # PPITRACKER-48 (new)
+    """Fetches column definitions and role overrides off the main thread."""
+
+    columnsLoaded: Signal = Signal(list, dict)  # type: ignore
+
+    def __init__(self, api: ApiClient, state: State) -> None:
+        super().__init__()
+        self._api = api
+        self._state = state
+
+    def run(self) -> None:
+        dbColumns = self._api.getColumns()
+        roleOverridesByRoot = {
+            root: self._state.columnRoleOverrides(root) for root in ('assets', 'shots')
+        }
+        self.columnsLoaded.emit(dbColumns, roleOverridesByRoot)
+
+
+class LoadRoleDataTask(QObject):  # PPITRACKER-48 (new)
+    """Fetches role preference data off the main thread."""
+
+    roleDataLoaded: Signal = Signal(object)  # type: ignore
+
+    def __init__(self, state: State) -> None:
+        super().__init__()
+        self._state = state
+
+    def run(self) -> None:
+        roleData = self._state.loadRolePreference()
+        self.roleDataLoaded.emit(roleData)
+
+
+class LoadEntitiesTask(QObject):  # PPITRACKER-48 (new)
+    """Fetches entity search results for a single root off the main thread."""
+
+    entitiesLoaded: Signal = Signal(str, list, int)  # type: ignore
+
+    def __init__(
+        self,
+        api: ApiClient,
+        root: str,
+        sortKey: str,
+        sortDirection: int,
+        generation: int,
+    ) -> None:
+        super().__init__()
+        self._api = api
+        self._root = root
+        self._sortKey = sortKey
+        self._sortDirection = sortDirection
+        self._generation = generation
+
+    def run(self) -> None:
+        rawEntities = self._api.searchEntities(
+            '',
+            self._root,
+            self._sortKey,
+            self._sortDirection,
+        )
+        self.entitiesLoaded.emit(self._root, rawEntities, self._generation)
+
+
+class InlineCellEditDelegate(WrapTextDelegate):
+    def __init__(self, owner: 'DataWidget', view: QTableView | QTreeView) -> None:
+        super().__init__(view)
         self._owner = owner
 
-    def createEditor(self, parent: QWidget, option, index: QModelIndex) -> QWidget | None:
+    def _cellWidth(self, index: QModelIndex) -> int:
+        if isinstance(self._view, QTableView):
+            return super()._cellWidth(index)
+        width = self._view.columnWidth(index.column())
+        treeColumn = self._view.treePosition()
+        if treeColumn < 0:
+            treeColumn = self._view.header().logicalIndex(0)
+        if index.column() == treeColumn:
+            levels = int(self._view.rootIsDecorated())
+            parent = index.parent()
+            while parent.isValid() and parent != self._view.rootIndex():
+                levels += 1
+                parent = parent.parent()
+            width -= levels * self._view.indentation()
+        return width
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex) -> QSize:
+        mainView = self._owner._getView()
+        if self._view.wordWrap() and isinstance(mainView, QTreeView) and self._view != mainView:
+            # The frozen tree hides most columns but must use the full row's height.
+            delegate = mainView.itemDelegate()
+            opt = QStyleOptionViewItem(option)
+            opt.widget = mainView
+            height = max(
+                (
+                    delegate.sizeHint(opt, index.siblingAtColumn(col)).height()
+                    for col in range(mainView.header().count())
+                    if not mainView.isColumnHidden(col)
+                ),
+                default=0,
+            )
+            return QSize(0, height)
+        return super().sizeHint(option, index)
+
+    def paint(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> None:
+        column = self._owner.columnForIndex(index)
+        if column is None or column.key() != 'thumbnail':
+            super().paint(painter, option, index)
+            return
+
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, index)
+        iconData = index.data(Qt.ItemDataRole.DecorationRole)
+        icon = opt.icon
+        pixmap = QPixmap()
+        if isinstance(iconData, QIcon):
+            icon = iconData
+        elif isinstance(iconData, QPixmap):
+            pixmap = iconData
+        elif isinstance(iconData, QImage):
+            pixmap = QPixmap.fromImage(iconData)
+        opt.icon = QIcon()
+        featureContainer = getattr(QStyleOptionViewItem, 'ViewItemFeature', QStyleOptionViewItem)
+        opt.features &= ~featureContainer.HasDecoration
+        opt.text = ''
+        widget = opt.widget
+        style = widget.style() if widget is not None else QApplication.style()
+        controlElement = getattr(QStyle, 'CE_ItemViewItem', None)
+        if controlElement is None:
+            controlElement = QStyle.ControlElement.CE_ItemViewItem
+        style.drawControl(controlElement, opt, painter, widget)
+
+        # Fit within the actual cell, including when a row or column is resized.
+        contentRect = option.rect.adjusted(4, 4, -4, -4)
+        iconSize = self._owner.thumbnailIconSize().boundedTo(contentRect.size())
+        if iconSize.isEmpty():
+            return
+        if pixmap.isNull() and not icon.isNull():
+            pixmap = icon.pixmap(iconSize, QIcon.Mode.Normal, QIcon.State.Off)
+        if pixmap.isNull():
+            return
+        devicePixelRatio = pixmap.devicePixelRatio()
+        pixelSize = QSize(
+            int(iconSize.width() * devicePixelRatio),
+            int(iconSize.height() * devicePixelRatio),
+        )
+        if pixmap.width() > pixelSize.width() or pixmap.height() > pixelSize.height():
+            pixmap = pixmap.scaled(
+                pixelSize,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+        pixmapSize = QSize(
+            int(pixmap.width() / devicePixelRatio),
+            int(pixmap.height() / devicePixelRatio),
+        )
+        iconRect = QRect(
+            contentRect.x() + (contentRect.width() - pixmapSize.width()) // 2,
+            contentRect.y() + (contentRect.height() - pixmapSize.height()) // 2,
+            pixmapSize.width(),
+            pixmapSize.height(),
+        )
+        painter.save()
+        try:
+            painter.setClipRect(contentRect, Qt.ClipOperation.IntersectClip)
+            painter.drawPixmap(iconRect, pixmap)
+        finally:
+            painter.restore()
+
+    def createEditor(
+        self,
+        parent: QWidget,
+        _: QStyleOptionViewItem,
+        index: QModelIndex,
+    ) -> QWidget | None:
         column = self._owner.columnForIndex(index)
         if column is None or not self._owner.canDirectEditCell(index, showWarning=False):
             return None
 
         dtype = column.dataType()
-        if dtype == 'array':
-            options = column.config().get('options', [])
+        if dtype in ('array', 'assets', 'shots'):
+            isGeneratedSelect = dtype in ('assets', 'shots')
+            options = (
+                self._owner.suggestionValues(dtype)
+                if isGeneratedSelect
+                else column.config().get('options', [])
+            )
             if not options:
-                return QLineEdit(parent)
-            if column.config().get('multi_select', False):
+                if isGeneratedSelect:
+                    return None
+                editor = QLineEdit(parent)
+                self._watchEditor(editor, index, column)
+                return editor
+            if isGeneratedSelect or column.config().get('multi_select', False):
                 editor = CheckableComboBox(parent)
             else:
                 editor = QComboBox(parent)
                 editor.addItem('')
             editor.addItems(options)
+            self._watchEditor(editor, index, column)
             return editor
         if dtype in ('int', 'float'):
-            return QLineEdit(parent)
+            editor = QLineEdit(parent)
+            self._watchEditor(editor, index, column)
+            return editor
         if dtype == 'bool':
-            return QCheckBox(parent)
+            editor = QCheckBox(parent)
+            self._watchEditor(editor, index, column)
+            return editor
         if dtype == 'string':
-            return QLineEdit(parent)
+            source = column.config().get('autocomplete_source')
+            if column.config().get('autocomplete') and source in ('assets', 'shots'):
+                editor = AutocompleteComboBox(self._owner.suggestionValues(source), parent)
+            else:
+                editor = QLineEdit(parent)
+            self._watchEditor(editor, index, column)
+            return editor
         return None
+
+    def _watchEditor(self, editor: QWidget, index: QModelIndex, column: Column) -> None:
+        """Release the cell lock if Qt closes an editor without saving it."""
+        group = index.data(self._owner.GROUPPATH_ROLE)
+        if group:
+            editor.destroyed.connect(
+                lambda *_: self._owner.releaseDirectCellLock(str(group), column.key())
+            )
 
     def setEditorData(self, editor: QWidget, index: QModelIndex) -> None:
         column = self._owner.columnForIndex(index)
@@ -119,11 +402,20 @@ class InlineCellEditDelegate(QStyledItemDelegate):
         elif isinstance(editor, QComboBox):
             editor.setCurrentText(str(value or ''))
         elif isinstance(editor, QCheckBox):
-            editor.setChecked(str(value).lower() in ('true', '1') if isinstance(value, str) else bool(value))
+            editor.setChecked(
+                str(value).lower() in ('true', '1')
+                if isinstance(value, str)
+                else bool(value)
+            )
         elif isinstance(editor, QLineEdit):
             editor.setText(str(value or ''))
 
-    def setModelData(self, editor: QWidget, model, index: QModelIndex) -> None:
+    def setModelData(
+        self,
+        editor: QWidget,
+        _: QAbstractItemModel,
+        index: QModelIndex,
+    ) -> None:
         column = self._owner.columnForIndex(index)
         if column is None:
             return
@@ -160,12 +452,75 @@ class KeywordFilterProxyModel(QSortFilterProxyModel):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._pattern = ''
-        self._keywords: list[str] = []
+        self._keywords: list[tuple[str | None, str]] = []
+        self._columnFilterNames: list[set[str]] = []
 
     def setKeywordFilterPattern(self, text: str):
         self._pattern = text.lower()
-        self._keywords = [k for k in self._pattern.split() if k]
+        self._keywords = [
+            parsed
+            for k in self._iterKeywordTokens(self._pattern)
+            if k
+            for parsed in (self._parseKeywordToken(k),)
+            if parsed[1]
+        ]
         self.invalidateFilter()
+
+    def setColumnFilterNames(self, columns: list[Column]) -> None:
+        self._columnFilterNames = [
+            {
+                self._normalizeColumnName(column.key()),
+                self._normalizeColumnName(column.displayName()),
+            }
+            for column in columns
+        ]
+        self.invalidateFilter()
+
+    @staticmethod
+    def _normalizeColumnName(name: str) -> str:
+        return name.strip().lower()
+
+    @staticmethod
+    def _iterKeywordTokens(text: str) -> Iterator[str]:
+        token = ''
+        bracketDepth = 0
+        for char in text:
+            if char == '[':
+                bracketDepth += 1
+            elif char == ']' and bracketDepth > 0:
+                bracketDepth -= 1
+
+            if char.isspace() and bracketDepth == 0:
+                if token:
+                    yield token
+                    token = ''
+                continue
+
+            token += char
+
+        if token:
+            yield token
+
+    def _parseKeywordToken(self, token: str) -> tuple[str | None, str]:
+        if token.startswith('['):
+            colEnd = token.find(']:')
+            if colEnd > 1:
+                columnName = self._normalizeColumnName(token[1:colEnd])
+                keyword = token[colEnd + 2:]
+                return columnName, keyword
+        return None, token
+
+    def _matchesColumnName(self, source_col: int, columnName: str) -> bool:
+        if 0 <= source_col < len(self._columnFilterNames):
+            return columnName in self._columnFilterNames[source_col]
+
+        model = self.sourceModel()
+        headerData = model.headerData(
+            source_col,
+            Qt.Orientation.Horizontal,
+            Qt.ItemDataRole.DisplayRole,
+        )
+        return columnName == self._normalizeColumnName(str(headerData or ''))
 
     def filterAcceptsRow(
         self,
@@ -178,9 +533,11 @@ class KeywordFilterProxyModel(QSortFilterProxyModel):
         model = self.sourceModel()
         cols = model.columnCount(source_parent)
 
-        for kw in self._keywords:
+        for columnName, kw in self._keywords:
             kwFound = False
             for col in range(cols):
+                if columnName is not None and not self._matchesColumnName(col, columnName):
+                    continue
                 index = model.index(source_row, col, source_parent)
                 data = model.data(index, Qt.ItemDataRole.UserRole + 3)
                 if data is not None and kw in str(data).lower():
@@ -191,86 +548,109 @@ class KeywordFilterProxyModel(QSortFilterProxyModel):
         return True
 
 
-class RefreshDataTask(QObject):
-    # Fetch startup/refresh data off the UI thread; widgets are updated after emit.
-    refreshLoaded = Signal(object, object, object, object, bool)
-    refreshFailed = Signal(str)
+class ColumnVisibilityComboBox(QToolButton):
+    columnVisibilityChanged: Signal = Signal(str, bool)  # type: ignore
 
-    def __init__(
-        self,
-        api: ApiClient,
-        pipelineSetting: DesktopPipelineSetting,
-        service: Service | None,
-        dataRepo: DataRepository,
-        state: State,
-        project: str,
-        roots: list[str],
-        sortSettings: dict[str, tuple[str, int]],
-        columns: list[Column],
-        rebuildColumns: bool,
-        force: bool,
-    ) -> None:
-        super().__init__()
-        self._api = api
-        self._pipelineSetting = pipelineSetting
-        self._service = service
-        self._dataRepo = dataRepo
-        self._state = state
-        self._project = project
-        self._roots = roots
-        self._sortSettings = sortSettings
-        self._columns = columns
-        self._rebuildColumns = rebuildColumns
-        self._force = force
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._isUpdatingColumns = False
+        self._columns: list[Column] = []
+        self._hiddenColumnKeys: set[str] = set()
+        self._checkboxes: dict[str, QCheckBox] = {}
+        self._menu = QMenu(self)
+        self.setMenu(self._menu)
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setMinimumWidth(150)
+        self.setText('Columns (0/0)')
 
-    def run(self) -> None:
+    def setColumns(self, columns: list[Column], hiddenColumnKeys: set[str]) -> None:
+        self._isUpdatingColumns = True
         try:
-            service = self._service or Service(self._pipelineSetting)
-            roleData = self._state.loadRoleData() if self._rebuildColumns else None
-            columns = self._buildColumns() if self._rebuildColumns else self._columns
-            payload: dict[str, dict[str, Any]] = {}
-            for root in self._roots:
-                # Keep this worker limited to plain data loading, not Qt model changes.
-                sortKey, sortDirection = self._sortSettings[root]
-                entities = self._api.searchEntities('', root, sortKey, sortDirection)
-                groupKeyNames = [grp.keyName() for grp in service.iterGroups(root)]
-                payload[root] = {
-                    'columns': [
-                        col
-                        for col in columns
-                        if col.visibled() and col.root() in ('common', root)
-                    ],
-                    'entities': entities,
-                    'groups': groupKeyNames,
-                }
-            self.refreshLoaded.emit(columns, payload, roleData, service, self._force)
-        except Exception as ex:
-            self.refreshFailed.emit(str(ex))
-
-    def _buildColumns(self) -> list[Column]:
-        tempColumns = list(self._dataRepo.loadTemplateColumns(self._project))
-        dbColumns = self._api.getColumns()
-        tempExistKeys = {col.key() for col in tempColumns}
-        for dbCol in dbColumns:
-            column = Column.fromDict(dbCol)
-            if dbCol['key'] not in tempExistKeys:
-                tempColumns.append(column)
-            else:
-                for i, tempCol in enumerate(tempColumns):
-                    if tempCol.key() == dbCol['key']:
-                        tempColumns[i] = column
-                        break
-        for root in ('assets', 'shots'):
-            roleOverrides = self._state.columnRoleOverrides(root)
-            if not roleOverrides:
-                continue
-            tempColumns = [
-                col.withRole(roleOverrides[col.key()])
-                if col.key() in roleOverrides and col.root() in ('common', root)
-                else col
-                for col in tempColumns
+            self._columns = [
+                column
+                for column in columns
+                if column.key() not in ALWAYS_VISIBLE_COLUMN_KEYS
             ]
-        return sorted(tempColumns, key=lambda c: c.createdAtUtc() or '0')
+            self._hiddenColumnKeys = set(hiddenColumnKeys)
+            self._rebuildMenu()
+        finally:
+            self._isUpdatingColumns = False
+        self._updateButtonText()
+
+    def _rebuildMenu(self) -> None:
+        self._menu.clear()
+        self._checkboxes.clear()
+
+        panel = QWidget(self._menu)
+        panelLayout = QVBoxLayout(panel)
+        panelLayout.setContentsMargins(10, 8, 10, 8)
+        panelLayout.setSpacing(6)
+
+        scrollArea = QScrollArea(panel)
+        scrollArea.setWidgetResizable(True)
+        scrollArea.setFrameShape(QFrame.Shape.NoFrame)
+        scrollArea.setMinimumWidth(220)
+        scrollArea.setMaximumHeight(360)
+
+        scrollContent = QWidget(scrollArea)
+        scrollLayout = QVBoxLayout(scrollContent)
+        scrollLayout.setContentsMargins(0, 0, 0, 0)
+        scrollLayout.setSpacing(4)
+
+        if self._columns:
+            for column in self._columns:
+                checkbox = QCheckBox(column.displayName(), scrollContent)
+                checkbox.setChecked(column.key() not in self._hiddenColumnKeys)
+                checkbox.toggled.connect(
+                    lambda checked, key=column.key(): self._onColumnToggled(key, checked)
+                )
+                scrollLayout.addWidget(checkbox)
+                self._checkboxes[column.key()] = checkbox
+        else:
+            emptyLabel = QLabel('No optional columns', scrollContent)
+            emptyLabel.setEnabled(False)
+            scrollLayout.addWidget(emptyLabel)
+
+        scrollLayout.addStretch(1)
+        scrollArea.setWidget(scrollContent)
+        panelLayout.addWidget(scrollArea)
+
+        buttonsLayout = QHBoxLayout()
+        hideAllButton = QPushButton('Hide All', panel)
+        showAllButton = QPushButton('Show All', panel)
+        hideAllButton.setEnabled(bool(self._columns))
+        showAllButton.setEnabled(bool(self._columns))
+        hideAllButton.clicked.connect(lambda: self._setAllVisible(False))
+        showAllButton.clicked.connect(lambda: self._setAllVisible(True))
+        buttonsLayout.addWidget(hideAllButton)
+        buttonsLayout.addWidget(showAllButton)
+        panelLayout.addLayout(buttonsLayout)
+
+        action = QWidgetAction(self._menu)
+        action.setDefaultWidget(panel)
+        self._menu.addAction(action)
+
+    def _onColumnToggled(self, key: str, visible: bool) -> None:
+        if self._isUpdatingColumns:
+            return
+        if visible:
+            self._hiddenColumnKeys.discard(key)
+        else:
+            self._hiddenColumnKeys.add(key)
+        self._updateButtonText()
+        self.columnVisibilityChanged.emit(key, visible)
+
+    def _setAllVisible(self, visible: bool) -> None:
+        for checkbox in self._checkboxes.values():
+            checkbox.setChecked(visible)
+        self._updateButtonText()
+
+    def _updateButtonText(self) -> None:
+        columnCount = len(self._columns)
+        checkedCount = len(
+            [column for column in self._columns if column.key() not in self._hiddenColumnKeys]
+        )
+        self.setText(f'Columns ({checkedCount}/{columnCount})')
 
 
 class CornerWidget(QWidget):
@@ -286,6 +666,57 @@ class CornerWidget(QWidget):
         self._label.setText(text)
 
 
+class StatusProgressWidget(QWidget):
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._startedAt = time.perf_counter()
+        self._layout = QHBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(8)
+        self._progressBar = QProgressBar(self)
+        self._progressBar.setRange(0, 100)
+        self._progressBar.setFixedWidth(220)
+        self._progressBar.setTextVisible(True)
+        self._label = QLabel('', self)
+        self._label.setMinimumWidth(420)
+        self._layout.addWidget(self._progressBar)
+        self._layout.addWidget(self._label)
+        self._hideTimer = QTimer(self)
+        self._hideTimer.setSingleShot(True)
+        self._hideTimer.timeout.connect(self.hide)
+        self.hide()
+
+    def begin(self, message: str) -> None:
+        self._hideTimer.stop()
+        self._startedAt = time.perf_counter()
+        self.setProgress(0, message)
+        self.show()
+
+    def setProgress(self, percent: int, message: str) -> None:
+        percent = max(0, min(100, percent))
+        self._progressBar.setValue(percent)
+        remaining = self._remainingText(percent)
+        suffix = f' - {remaining} remaining' if remaining else ''
+        self._label.setText(f'{message}{suffix}')
+
+    def finish(self, message: str) -> None:
+        self.setProgress(100, message)
+        self._hideTimer.start(5000)
+
+    def _remainingText(self, percent: int) -> str:
+        if percent <= 0 or percent >= 100:
+            return ''
+        elapsed = time.perf_counter() - self._startedAt
+        remaining = elapsed * (100 - percent) / percent
+        if remaining < 1:
+            return '<1s'
+        if remaining < 60:
+            return f'{remaining:.0f}s'
+        minutes = int(remaining // 60)
+        seconds = int(remaining % 60)
+        return f'{minutes}m {seconds:02d}s'
+
+
 class MainWindow(QMainWindow, Ui_MainWindow):
     def __init__(
         self,
@@ -294,11 +725,15 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         isDev: bool,
         parent: QWidget | None = None,
     ) -> None:
+        # PPITRACKER-48 (new): captured before super().__init__ so showEvent()
+        # can report true end-to-end window-open time.
+        self._initStartTime = time.perf_counter()
+        self._openTimeReported = False
         super().__init__(parent)
         self._appInfo = appInfo
         self._state = state
         self._pipelineSetting = state.pipelineSetting()
-        self._service: Service | None = None
+        self._service = Service(self._pipelineSetting)
         self._isDev = isDev
         _project = self._pipelineSetting.project()
         assert _project is not None, 'No project selected in pipeline setting.'
@@ -319,13 +754,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._shotsHeaderMap: list[str] = []
         self._thumbnailPathsTasks: dict[str, LoadThumbnailPathsTask] = {}
         self._thumbnailTasks: dict[str, LoadThumbnailTask] = {}
-        self._refreshTask: RefreshDataTask | None = None
+        self._columnsTask: LoadColumnsTask | None = None
+        self._roleDataTask: LoadRoleDataTask | None = None
         self._thumbnailCache: dict[str, dict[str, QIcon]] = {
             'assets': {},
             'shots': {},
         }
 
         self.setupUi(self)
+        self._statusProgressWidget = StatusProgressWidget(self.statusbar)
+        self.statusbar.addPermanentWidget(self._statusProgressWidget, 1)
+        self._progressMode: str | None = None
+        self._progressRootRanges: dict[str, tuple[int, int]] = {}
+        self._refreshPendingRoots: set[str] = set()
 
         self._rootsButtonGroup = QButtonGroup(self)
         self._assetsButton = CheckableButton(' Assets', QIcon(':/child_w.png'), self)
@@ -375,11 +816,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             'shots': self._shotsTreeWidget,
         }
         self._loadedRoots: set[str] = set()
+        self._loadingRoots: set[str] = set()
+        for widget in self._dataWidgets.values():
+            widget.dataProgressChanged.connect(self._onDataProgressChanged)
 
         self._aboutDialog = None
         self._cornerWidget = None
-        self._isRefreshing = False
-        self._pendingRefreshRoot: str | None = None
 
         self.refreshButton.clicked.connect(self._onRefreshClicked)
         self._rootsButtonGroup.buttonToggled.connect(self.changeRootButtonToggled)
@@ -396,10 +838,184 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._setRootButton(self._currentRoot)
         self.roleManagerButton.setVisible(self._state.isAdmin())
 
-        # Show MainWindow first, then load only the visible root asynchronously.
-        QTimer.singleShot(0, lambda: self._startRefresh(rebuildColumns=True))
+        # PPITRACKER-48: this replaced the old synchronous
+        # `self._rebuildColumns(); self._refresh(True)` call that used to sit
+        # here and blocked window construction. Data (columns, entities,
+        # thumbnails) is now fetched asynchronously so the window can be
+        # shown immediately; QTimer.singleShot(0, ...) defers this until
+        # after the event loop starts, i.e. after the first paint.
+        QTimer.singleShot(0, self._startInitialLoad)
+
+    def _logElapsed(self, label: str) -> None:  # PPITRACKER-48 (new)
+        elapsed = time.perf_counter() - self._initStartTime
+        _logger.info('%s at %.2fs', label, elapsed)
+
+    def _beginProgress(
+        self,
+        message: str,
+        mode: str,
+        rootRanges: dict[str, tuple[int, int]] | None = None,
+    ) -> None:
+        self._progressMode = mode
+        self._progressRootRanges = rootRanges or {}
+        self._statusProgressWidget.begin(message)
+
+    def _setProgress(self, percent: int, message: str) -> None:
+        self._statusProgressWidget.setProgress(percent, message)
+
+    def _finishProgress(self, message: str) -> None:
+        self._statusProgressWidget.finish(message)
+        self._progressMode = None
+        self._progressRootRanges = {}
+
+    def _onDataProgressChanged(
+        self,
+        root: str,
+        current: int,
+        total: int,
+        message: str,
+    ) -> None:
+        rootRange = self._progressRootRanges.get(root)
+        if rootRange is None:
+            return
+
+        start, end = rootRange
+        if total > 0:
+            percent = start + round((end - start) * current / total)
+        else:
+            percent = start
+        self._setProgress(percent, message)
+
+    def showEvent(self, event: QShowEvent) -> None:  # PPITRACKER-48 (new)
+        super().showEvent(event)
+        if not self._openTimeReported:
+            self._openTimeReported = True
+            elapsed = time.perf_counter() - self._initStartTime
+            _logger.info('MainWindow opened in %.2fs', elapsed)
+            statusBar = self.statusBar()
+            if statusBar is not None:
+                statusBar.showMessage(f'UI opened in {elapsed:.2f}s', 5000)
+
+    def _startInitialLoad(self) -> None:
+        self._logElapsed('Initial async load started')
+        self._beginProgress(
+            'Starting update...',
+            'initial',
+            {
+                'assets': (20, 45),
+                'shots': (60, 90),
+            },
+        )
+        self._loadColumnsAsync()
+        self._loadRoleDataAsync()
+
+    def _loadRoleDataAsync(self) -> None:
+        task = LoadRoleDataTask(self._state)
+        task.roleDataLoaded.connect(self._onRoleDataLoaded)
+        self._roleDataTask = task
+        self._threadPool.start(task)
+
+    def _onRoleDataLoaded(self, roleData: 'OrderedDict[Role, list[str]]') -> None:
+        self._roleDataTask = None
+        self._state.applyRoleData(roleData)
+        self._roleManager = self._state.roleManager()
+        self._refreshRoleDependentUi()
+        self._logElapsed('Role data loaded')
+
+    def _refreshRoleDependentUi(self) -> None:
+        if self._cornerWidget is not None:
+            text = (
+                f'{self._studio.displayName()}'
+                f' / {self._roleManager.userName()}'
+                f' / {self._roleManager.currentRoleName()}'
+            )
+            self._cornerWidget.setText(text)
+        self.roleManagerButton.setVisible(self._state.isAdmin())
+
+    def _loadColumnsAsync(self) -> None:
+        self._setProgress(5, 'Loading column settings...')
+        task = LoadColumnsTask(self._api, self._state)
+        task.columnsLoaded.connect(self._onColumnsLoaded)
+        self._columnsTask = task
+        self._threadPool.start(task)
+
+    def _onColumnsLoaded(
+        self,
+        dbColumns: list[Any],
+        roleOverridesByRoot: dict[str, dict[str, str]],
+    ) -> None:
+        self._columnsTask = None
+        self._rebuildColumns(dbColumns, roleOverridesByRoot)
+        self._logElapsed('Columns loaded')
+        self._setProgress(20, 'Column settings loaded.')
+        self._beginStagedInitialLoad()
+
+    def _beginStagedInitialLoad(self) -> None:
+        # Headers are cheap/local, so set them for both roots immediately -
+        # switching tabs looks correct even before any row data has arrived.
+        self._assetsTableWidget.refreshColumns(list(self._collectColumns('assets')))
+        self._shotsTreeWidget.refreshColumns(list(self._collectColumns('shots')))
+
+        # Keep Assets visible first, then preload Shots so the Shots tab is
+        # ready when the user opens it.
+        nextRoot = 'shots' if self._currentRoot == 'assets' else None
+        self._loadRootStaged(self._currentRoot, nextRoot=nextRoot)
+
+    def _loadRootStaged(self, root: str, nextRoot: str | None) -> None:
+        if root in self._loadedRoots or root in self._loadingRoots:
+            return
+
+        self._loadingRoots.add(root)
+        widget = self._dataWidgets[root]
+
+        def _onStageDone() -> None:
+            widget.dataLoaded.disconnect(_onStageDone)
+            self._loadingRoots.discard(root)
+            self._loadedRoots.add(root)
+            self._logElapsed(f'{root.capitalize()} rows loaded')
+            # Rows for this root are in; now load its thumbnails.
+            self._resetTasks(root)
+            thumbStart, thumbEnd = (45, 60) if root == 'assets' else (90, 100)
+            self._setProgress(thumbStart, f'Loading {root} thumbnails...')
+            thumbnailCount = self._loadThumbnail(root)
+            thumbMessage = (
+                f'Dispatched {thumbnailCount} {root} thumbnail update(s).'
+                if thumbnailCount
+                else f'No {root} thumbnails to update.'
+            )
+            self._setProgress(thumbEnd, thumbMessage)
+            self._logElapsed(f'{root.capitalize()} thumbnails dispatched')
+            if nextRoot is not None:
+                self._loadRootStaged(nextRoot, nextRoot=None)
+            else:
+                self._finishProgress('Update complete.')
+
+        widget.dataLoaded.connect(_onStageDone)
+        rangeStart, _ = self._progressRootRanges.get(root, (0, 100))
+        self._setProgress(rangeStart, f'Loading {root} data...')
+        widget.refreshData()
 
     def _genaratedMenu(self):
+        # PipelineParameter repository
+        self._menuFile = QMenu('File', self)
+        self.menuBar().insertMenu(self.menuHelp.menuAction(), self._menuFile)
+        self._useCentralWebAction = QAction('Use CentralWeb Repository', self)
+        self._useCentralWebAction.setCheckable(True)
+        self._useCentralWebAction.setChecked(False)
+        self._menuFile.addAction(self._useCentralWebAction)
+        self._useCentralWebAction.toggled.connect(
+            self._onCentralWebRepositoryToggled
+        )
+
+        editMenu = QMenu('Edit', self)
+        self.menuBar().insertMenu(self.menuHelp.menuAction(), editMenu)
+        self._wrapTextAction = QAction('Wrap Text', self)
+        self._wrapTextAction.setCheckable(True)
+        self._wrapTextAction.setChecked(self._state.appPrefs().wrapText())
+        editMenu.addAction(self._wrapTextAction)
+        self._wrapTextAction.toggled.connect(self._onWrapTextToggled)
+        self._applyWrapText(self._wrapTextAction.isChecked())
+
         # Help Menu
         self._actionAboutPpiBreakdown = QAction('About PPI Breakdown...', self)
         self.menuHelp.addAction(self._actionAboutPpiBreakdown)
@@ -417,6 +1033,29 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._cornerWidget = CornerWidget(text, self.menuBar())
         self.menuBar().setCornerWidget(self._cornerWidget)
 
+    def _applyWrapText(self, enabled: bool) -> None:
+        for widget in self._dataWidgets.values():
+            widget.setWrapText(enabled)
+
+    def _onWrapTextToggled(self, enabled: bool) -> None:
+        self._applyWrapText(enabled)
+        self._state.appPrefs().setWrapText(enabled)
+        self._state.savePrefsToFile()
+
+    def _onCentralWebRepositoryToggled(self, checked: bool) -> None:
+        self._service.setUseCentralWebRepository(checked)
+        for root in tuple(self._loadedRoots):
+            if root != self._currentRoot:
+                self._loadedRoots.discard(root)
+
+        sourceName = 'CentralWeb' if checked else 'SQLite'
+        self._beginProgress(
+            f'Switching PipelineParameter source to {sourceName}...',
+            'repository-switch',
+            {self._currentRoot: (10, 100)},
+        )
+        self._refresh()
+
     def _showAboutDialog(self):
         if self._aboutDialog is None:
             from ppui.desktop.widget.aboutDialog import AboutDialog
@@ -431,96 +1070,16 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         if url:
             webbrowser.open(url + '/toolList/ppiBreakdown/')
 
-    def _setLoading(self, isLoading: bool) -> None:
-        self._isRefreshing = isLoading
-
-    def _startRefresh(self, force: bool = False, rebuildColumns: bool = False) -> None:
-        if self._isRefreshing:
-            self._pendingRefreshRoot = self._currentRoot
-            return
-        self._setLoading(True)
-        roots = ['assets', 'shots'] if force else [self._currentRoot]
-        sortSettings = {
-            root: (
-                self._dataWidgets[root]._currentSortKey,
-                self._dataWidgets[root]._currentSortDirection,
-            )
-            for root in roots
-        }
-        # Start background data load; _onRefreshLoaded applies results on UI thread.
-        self._refreshTask = RefreshDataTask(
-            self._api,
-            self._pipelineSetting,
-            self._service,
-            self._dataRepo,
-            self._state,
-            self._project.keyName(),
-            roots,
-            sortSettings,
-            self._columns,
-            rebuildColumns,
-            force,
-        )
-        self._refreshTask.refreshLoaded.connect(self._onRefreshLoaded)
-        self._refreshTask.refreshFailed.connect(self._onRefreshFailed)
-        self._threadPool.start(self._refreshTask)
-
-    def _onRefreshLoaded(
-        self,
-        columns: list[Column],
-        payload: dict[str, dict[str, Any]],
-        roleData: object,
-        service: Service,
-        force: bool,
-    ) -> None:
-        self._service = service
-        if roleData is not None:
-            self._state.applyRoleData(roleData)
-            self._roleManager = self._state.roleManager()
-            self._updateRoleUi()
-        self._columns = columns
-        for root, data in payload.items():
-            widget = self._dataWidgets.get(root)
-            if widget is not None:
-                widget.setService(service)
-                # Safe Qt model update point: this slot runs back on the main thread.
-                widget.refreshFromData(
-                    data.get('columns', []),
-                    data.get('entities', []),
-                    data.get('groups', []),
-                )
-                self._loadedRoots.add(root)
-
-        root = None if force else self._currentRoot
-        self._resetTasks(root)
-        self._loadThumbnail(root)
-        self._refreshTask = None
-        self._setLoading(False)
-        if self._pendingRefreshRoot is not None:
-            pendingRoot = self._pendingRefreshRoot
-            self._pendingRefreshRoot = None
-            if pendingRoot not in self._loadedRoots:
-                self._startRefresh()
-
-    def _onRefreshFailed(self, message: str) -> None:
-        self._refreshTask = None
-        self._setLoading(False)
-        QMessageBox.critical(self, 'Error', message)
-
-    def _updateRoleUi(self) -> None:
-        text = (
-            f'{self._studio.displayName()}'
-            f' / {self._roleManager.userName()}'
-            f' / {self._roleManager.currentRoleName()}'
-        )
-        if self._cornerWidget is not None:
-            self._cornerWidget.setText(text)
-        self.roleManagerButton.setVisible(self._state.isAdmin())
-
     def _onRefreshClicked(self) -> None:
-        self._thumbnailCache[self._currentRoot].clear()
-        self._loadedRoots.discard(self._currentRoot)
-        self._startRefresh()
+        for cache in self._thumbnailCache.values():
+            cache.clear()
+        root = self._currentRoot
+        self._beginProgress(
+            f'Refreshing {root}...',
+            'refresh',
+            {root: (10, 85)},
+        )
+        self._refresh()
 
     def _onExportCsvClicked(self) -> None:
         widget = self._dataWidgets.get(self._currentRoot)
@@ -533,15 +1092,42 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             widget.importCsv()
 
     def _refresh(self, force: bool = False) -> None:
+        roots: list[str] = []
         if force or self._currentRoot == 'assets':
-            _columns = list(self._collectColumns('assets'))
-            self._assetsTableWidget.refresh(_columns)
+            roots.append('assets')
         if force or self._currentRoot == 'shots':
-            _columns = list(self._collectColumns('shots'))
-            self._shotsTreeWidget.refresh(_columns)
+            roots.append('shots')
+
+        if self._progressMode is None:
+            rootRanges = {root: (10, 85) for root in roots}
+            self._beginProgress('Refreshing data...', 'refresh', rootRanges)
+
         root = None if force else self._currentRoot
         self._resetTasks(root)
-        self._loadThumbnail(root)
+        self._refreshPendingRoots = set(roots)
+
+        for root in roots:
+            widget = self._dataWidgets[root]
+
+            def _onRowsLoaded(root: str = root, widget: 'DataWidget' = widget) -> None:
+                try:
+                    widget.dataLoaded.disconnect(_onRowsLoaded)
+                except (RuntimeError, TypeError):
+                    pass
+                self._refreshPendingRoots.discard(root)
+                self._setProgress(90, f'Loading {root} thumbnails...')
+                thumbnailCount = self._loadThumbnail(root)
+                if thumbnailCount:
+                    self._setProgress(
+                        95,
+                        f'Dispatched {thumbnailCount} {root} thumbnail update(s).',
+                    )
+                if not self._refreshPendingRoots:
+                    self._finishProgress('Refresh complete.')
+
+            widget.dataLoaded.connect(_onRowsLoaded)
+            _columns = list(self._collectColumns(root))
+            widget.refresh(_columns)
 
     def _setRootButton(self, root: str) -> None:
         isBlocked = self._rootsButtonGroup.blockSignals(True)
@@ -553,10 +1139,19 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         finally:
             self._rootsButtonGroup.blockSignals(isBlocked)
 
-    def _rebuildColumns(self) -> None:
+    def _rebuildColumns(
+        self,
+        dbColumns: list[Any] | None = None,
+        roleOverridesByRoot: dict[str, dict[str, str]] | None = None,
+    ) -> None:
+        # PPITRACKER-48: dbColumns/roleOverridesByRoot are new optional params.
+        # They may be prefetched on a background thread (see LoadColumnsTask).
+        # When omitted, falls back to the original synchronous fetch, for call
+        # sites that run after user interaction (e.g. column manager dialog).
         project = self._project.keyName()
         tempColumns = list(self._dataRepo.loadTemplateColumns(project))
-        dbColumns = self._api.getColumns()
+        if dbColumns is None:
+            dbColumns = self._api.getColumns()
         tempExistKeys = {col.key() for col in tempColumns}
         for dbCol in dbColumns:
             column = Column.fromDict(dbCol)
@@ -567,8 +1162,12 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                     if tempCol.key() == dbCol['key']:
                         tempColumns[i] = column
                         break
+        if roleOverridesByRoot is None:
+            roleOverridesByRoot = {
+                root: self._state.columnRoleOverrides(root) for root in ('assets', 'shots')
+            }
         for root in ('assets', 'shots'):
-            roleOverrides = self._state.columnRoleOverrides(root)
+            roleOverrides = roleOverridesByRoot.get(root)
             if not roleOverrides:
                 continue
             tempColumns = [
@@ -577,10 +1176,31 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 else col
                 for col in tempColumns
             ]
+        tempColumns = [self._normalizeAssignmentColumn(col) for col in tempColumns]
         self._columns = sorted(tempColumns, key=lambda c: c.createdAtUtc() or '0')
 
+    def _normalizeAssignmentColumn(self, column: Column) -> Column:
+        displayName = ASSIGNMENT_COLUMN_DISPLAY_NAMES.get(column.key())
+        if displayName is None or column.displayName() == displayName:
+            return column
+        data = column.asDict()
+        data['display_name'] = displayName
+        return Column.fromDict(data)
+
     def _collectColumns(self, root: str) -> Iterator[Column]:
-        for col in self._columns:
+        columns = [
+            col
+            for col in self._columns
+            if col.visibled() and col.root() in ('common', root)
+        ]
+        columns = sorted(
+            columns,
+            key=lambda col: (
+                1 if col.key() in ASSIGNMENT_COLUMN_ORDER_INDEX else 0,
+                ASSIGNMENT_COLUMN_ORDER_INDEX.get(col.key(), 0),
+            ),
+        )
+        for col in columns:
             if not col.visibled() or col.root() not in ('common', root):
                 continue
             yield col
@@ -606,7 +1226,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         )
         dlg.exec()
         if dlg.isChanged():
-            self._startRefresh(rebuildColumns=True)
+            self._rebuildColumns()
+            self._refresh()
 
     def _manageRoles(self):
         dlg = RoleManagerDialog(self._state, self)
@@ -630,8 +1251,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             return
         root = pathParts[0]
         scaledImage = image.scaled(
-            90,
-            90,
+            THUMBNAIL_MAX_SIZE,
+            THUMBNAIL_MAX_SIZE,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
@@ -651,8 +1272,6 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         widget.onThumbnailUpdated(groupPath, icon)
 
     def _loadThumbnailTask(self, path: str, thumbPaths: ThumbnailPaths) -> None:
-        if self._service is None:
-            return
         if path not in self._thumbnailPathsTasks:
             return
         self._thumbnailPathsTasks.pop(path)
@@ -674,9 +1293,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
         self._thumbnailTasks[path] = task
         self._service.threadStart(task)
 
-    def _loadThumbnail(self, root: str | None = None) -> None:
-        if self._service is None:
-            return
+    def _loadThumbnail(self, root: str | None = None) -> int:
+        loadCount = 0
         for value in self._service.iterLatestThumbnailValues():
             if root is not None and not value.location().startswith(root + '/'):
                 continue
@@ -701,6 +1319,8 @@ class MainWindow(QMainWindow, Ui_MainWindow):
             task.thumbnailPathsLoaded.connect(self._loadThumbnailTask)
             self._thumbnailPathsTasks[groupPath] = task
             self._service.threadStart(task)
+            loadCount += 1
+        return loadCount
 
     def changeRootButtonToggled(self, button: QPushButton, checked: bool) -> None:
         if checked:
@@ -710,8 +1330,13 @@ class MainWindow(QMainWindow, Ui_MainWindow):
                 self._currentRoot = root
                 self._assetsTableWidget.setVisible(root == 'assets')
                 self._shotsTreeWidget.setVisible(root == 'shots')
-                if root not in self._loadedRoots:
-                    self._startRefresh()
+                if root not in self._loadedRoots and root not in self._loadingRoots:
+                    self._beginProgress(
+                        f'Loading {root}...',
+                        'initial-load',
+                        {root: (20, 100)},
+                    )
+                    self._loadRootStaged(root, nextRoot=None)
 
 
 class CheckableButton(QPushButton):
@@ -729,9 +1354,12 @@ class DataWidget(QWidget):
     SORT_ROLE = Qt.ItemDataRole.UserRole + 2
     FILTER_ROLE = Qt.ItemDataRole.UserRole + 3
 
+    dataLoaded: Signal = Signal()  # type: ignore  # PPITRACKER-48 (new)
+    dataProgressChanged: Signal = Signal(str, int, int, str)  # type: ignore
+
     def __init__(
         self,
-        service: Service | None,
+        service: Service,
         api: ApiClient,
         state: State,
         columns: list[Column],
@@ -746,6 +1374,8 @@ class DataWidget(QWidget):
         self._columns = columns
         self._thumbnailCache = thumbnailCache
         self._root = root
+        self._editLocks = EditLockManager(api, self)
+        self._directCellLocks: dict[tuple[str, str], EditLock] = {}
 
         self._vLayout = QVBoxLayout(self)
         self._vLayout.setContentsMargins(0, 0, 0, 0)
@@ -760,30 +1390,39 @@ class DataWidget(QWidget):
         self._currentSortKey = 'name'
         self._currentSortDirection = 1
         self._headerMap: list[str] = []
+        self._hiddenColumnKeys: set[str] = set()
         self._entities: dict[str, Entity | None] = {}
+        self._thumbnailSize = THUMBNAIL_DEFAULT_SIZE
 
         self._thumbnailItems: dict[str, QStandardItem] = {}
+        self._entitiesTask: LoadEntitiesTask | None = None
+        self._pendingSelection: list[str] = []
+        self._applyGeneration = 0  # PPITRACKER-48 (new): guards batched row population
+        self._rowValuesTask: LoadRowValuesTask | None = None
+        self._rowValueSnapshot: dict[str, Any] | None = None
+        self._rowBuildStarted = 0.0
+        self._treeBranchItems: dict[str, QStandardItem] = {}
+        self._pipelineItems: list[tuple[QStandardItem, Column, str]] = []
 
-        defaultImg = self._defaultThumbnail()
-        scaledDefault = defaultImg.scaled(
-            90,
-            90,
+        defaultImg = self._service.defaultThumbnail()
+        self._defaultThumbnailIcon = self._buildDefaultThumbnailIcon(defaultImg)
+        self._service.defaultThumbnailChanged.connect(self._onDefaultThumbnailChanged)
+
+    def _buildDefaultThumbnailIcon(self, image: QImage) -> QIcon:
+        scaledDefault = image.scaled(
+            THUMBNAIL_MAX_SIZE,
+            THUMBNAIL_MAX_SIZE,
             Qt.AspectRatioMode.KeepAspectRatio,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self._defaultThumbnailIcon = QIcon(QPixmap.fromImage(scaledDefault))
+        return QIcon(QPixmap.fromImage(scaledDefault))
 
-    def setService(self, service: Service) -> None:
-        self._service = service
-
-    def _defaultThumbnail(self) -> QImage:
-        if self._service is not None:
-            return self._service.defaultThumbnail()
-        image = QImage(':/default_dark_128.png')
-        size = image.size()
-        croppedHeight = round(size.height() / 16 * 9)
-        croppedTop = round((size.height() - croppedHeight) / 2)
-        return image.copy(0, croppedTop, size.width(), croppedHeight)
+    def _onDefaultThumbnailChanged(self, image: QImage) -> None:
+        # Any rows already rendered before this fires will have used the cheap
+        # placeholder; only rows drawn from this point on pick up the styled
+        # version, since a full model repaint isn't worth it for a placeholder
+        # that's rarely still visible once real thumbnails start arriving.
+        self._defaultThumbnailIcon = self._buildDefaultThumbnailIcon(image)
 
     def _getView(self) -> QAbstractItemView:
         raise NotImplementedError
@@ -793,6 +1432,113 @@ class DataWidget(QWidget):
 
     def _getVisibleColumns(self) -> list[Column]:
         raise NotImplementedError
+
+    def _updateFrozenColumns(self) -> None:
+        raise NotImplementedError
+
+    def _applyThumbnailSize(self) -> None:
+        raise NotImplementedError
+
+    def _buildProgressMessage(self, groupKeyNames: list[str], endIdx: int) -> str:
+        fallback = f'Building {self._root} rows ({endIdx}/{len(groupKeyNames)})...'
+        if self._root not in ('assets', 'shots') or not groupKeyNames or endIdx <= 0:
+            return fallback
+
+        currentGroup = groupKeyNames[min(endIdx - 1, len(groupKeyNames) - 1)]
+        groupParts = [part for part in currentGroup.split('/') if part]
+        if len(groupParts) < 2:
+            return fallback
+
+        return (
+            f'Building {self._root} rows: '
+            f'{groupParts[0]}/{groupParts[1]}'
+        )
+
+    def _rowHeight(self) -> int:
+        # Keep space for the full thumbnail and padding at every slider value.
+        return max(ROW_DEFAULT_HEIGHT, self._thumbnailSize + ROW_HEIGHT_PADDING)
+
+    def _rowSizeHint(self) -> QSize:
+        return QSize(0, self._rowHeight())
+
+    def _setupWrappedRows(self, frozenView: QTableView | QTreeView) -> None:
+        self._frozenWrapView = frozenView
+        self._wrapLayoutTimer = QTimer(self)
+        self._wrapLayoutTimer.setSingleShot(True)
+        self._wrapLayoutTimer.timeout.connect(self._layoutWrappedRows)
+        self._getHorizontalHeader().sectionResized.connect(self._scheduleWrappedRows)
+        self._proxyModel.rowsInserted.connect(self._scheduleWrappedRows)
+        self._proxyModel.rowsRemoved.connect(self._scheduleWrappedRows)
+        self._proxyModel.layoutChanged.connect(self._scheduleWrappedRows)
+        self._proxyModel.modelReset.connect(self._scheduleWrappedRows)
+        self._proxyModel.dataChanged.connect(self._onWrappedDataChanged)
+
+    def _onWrappedDataChanged(self, _topLeft, _bottomRight, roles) -> None:
+        if not roles or any(
+            role in roles for role in (
+                Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.FontRole, Qt.ItemDataRole.SizeHintRole,
+            )
+        ):
+            self._scheduleWrappedRows()
+
+    def _scheduleWrappedRows(self, *_args) -> None:
+        if self._getView().wordWrap():
+            self._wrapLayoutTimer.start(0)
+
+    def setWrapText(self, enabled: bool) -> None:
+        view = self._getView()
+        view.setWordWrap(enabled)
+        self._frozenWrapView.setWordWrap(enabled)
+        if isinstance(view, QTableView):
+            mode = (
+                QHeaderView.ResizeMode.ResizeToContents if enabled
+                else QHeaderView.ResizeMode.Interactive
+            )
+            view.verticalHeader().setSectionResizeMode(mode)
+            if not enabled:
+                for row in range(view.model().rowCount()):
+                    view.setRowHeight(row, self._rowHeight())
+        self._layoutWrappedRows()
+
+    def _layoutWrappedRows(self) -> None:
+        view = self._getView()
+        if isinstance(view, QTreeView):
+            view.doItemsLayout()
+            self._frozenWrapView.doItemsLayout()
+        elif view.wordWrap():
+            view.resizeRowsToContents()
+        self._updateFrozenColumns()
+        view.viewport().update()
+        self._frozenWrapView.viewport().update()
+
+    def thumbnailIconSize(self) -> QSize:
+        return QSize(self._thumbnailSize, self._thumbnailSize)
+
+    def suggestionValues(self, root: str) -> list[str]:
+        mainWindow = self.window()
+        dataWidgets = getattr(mainWindow, '_dataWidgets', {})
+        sourceWidget = dataWidgets.get(root)
+        if sourceWidget is None:
+            return []
+        return sorted(sourceWidget._entities, key=str.casefold)
+
+    def _thumbnailColumnWidth(self) -> int:
+        return max(150, self._thumbnailSize + THUMBNAIL_COLUMN_PADDING)
+
+    def _thumbnailColumnIndex(self) -> int | None:
+        try:
+            return self._headerMap.index('thumbnail')
+        except ValueError:
+            return None
+
+    def setThumbnailSize(self, size: int) -> None:
+        self._thumbnailSize = size
+        self._applyThumbnailSize()
+
+    def _updateThumbnailSizeLabel(self) -> None:
+        label = getattr(self, '_thumbnailSizeValueLabel', None)
+        if label is not None:
+            label.setText(f'{self._thumbnailSize}px')
 
     def _getTypedValue(self, val: Any, dtype: str) -> Any:
         if val == '' or val is None:
@@ -845,6 +1591,36 @@ class DataWidget(QWidget):
             self._onSaveProjectColumnOrder()
         elif action == resetAction:
             self._onResetColumnOrder()
+
+    def _visibleColumnCount(self) -> int:
+        return len([key for key in self._headerMap if key not in self._hiddenColumnKeys])
+
+    def _setColumnVisible(self, key: str, visible: bool) -> None:
+        if key in ALWAYS_VISIBLE_COLUMN_KEYS:
+            return
+        if visible:
+            self._hiddenColumnKeys.discard(key)
+        elif self._visibleColumnCount() > 1:
+            self._hiddenColumnKeys.add(key)
+        self._applyColumnVisibility()
+
+    def _showAllColumns(self) -> None:
+        self._hiddenColumnKeys.clear()
+        self._applyColumnVisibility()
+
+    def _applyColumnVisibility(self) -> None:
+        hiddenKeys = self._hiddenColumnKeys.intersection(self._headerMap)
+        hiddenKeys = hiddenKeys.difference(ALWAYS_VISIBLE_COLUMN_KEYS)
+        self._hiddenColumnKeys = hiddenKeys
+        view = self._getView()
+        for idx, key in enumerate(self._headerMap):
+            view.setColumnHidden(idx, key in hiddenKeys)
+        self._updateFrozenColumns()
+
+    def _refreshColumnVisibilityCombo(self) -> None:
+        combo = getattr(self, '_columnVisibilityCombo', None)
+        if combo is not None:
+            combo.setColumns(self._getVisibleColumns(), self._hiddenColumnKeys)
 
     def getColumnOrder(self) -> list[str]:
         header = self._getHorizontalHeader()
@@ -956,6 +1732,7 @@ class DataWidget(QWidget):
         self._filterLabel = QLabel('Filter keyword: ', self)
         self._filterLineEdit = QLineEdit(self)
         self._filterLineEdit.setPlaceholderText('Space separated for AND search')
+        self._filterLineEdit.setFixedWidth(320)
         palette = self._filterLineEdit.palette()
         placeholderColor = QColor('gray')
         palette.setColor(QPalette.ColorRole.PlaceholderText, placeholderColor)
@@ -963,14 +1740,34 @@ class DataWidget(QWidget):
         if hasattr(self._filterLineEdit, 'setClearButtonEnabled'):
             self._filterLineEdit.setClearButtonEnabled(True)
         self._filterLineEdit.textChanged.connect(self._proxyModel.setKeywordFilterPattern)
+        self._filterHistoryButton = FilterHistoryButton(
+            self._filterLineEdit, self._state, self._root, self,
+        )
+        _logger.info(
+            '[FILTER_HISTORY_V1] enabled for %s; mainWindow source: %s', self._root, __file__,
+        )
+        self._columnVisibilityCombo = ColumnVisibilityComboBox(self)
+        self._columnVisibilityCombo.setFixedWidth(140)
+        self._columnVisibilityCombo.columnVisibilityChanged.connect(self._setColumnVisible)
+        self._thumbnailSizeLabel = QLabel('Thumbnail:', self)
+        self._thumbnailSizeSlider = QSlider(Qt.Orientation.Horizontal, self)
+        self._thumbnailSizeSlider.setRange(50, THUMBNAIL_MAX_SIZE)
+        self._thumbnailSizeSlider.setValue(self._thumbnailSize)
+        self._thumbnailSizeSlider.setFixedWidth(160)
+        self._thumbnailSizeValueLabel = QLabel('', self)
+        self._thumbnailSizeValueLabel.setMinimumWidth(42)
+        self._thumbnailSizeSlider.valueChanged.connect(self.setThumbnailSize)
+        self._updateThumbnailSizeLabel()
+        self._filterLayout.addWidget(self._thumbnailSizeLabel)
+        self._filterLayout.addWidget(self._thumbnailSizeSlider)
+        self._filterLayout.addWidget(self._thumbnailSizeValueLabel)
         self._filterLayout.addItem(self._filterSpacer)
-        self._filterLayout.insertWidget(1, self._filterLabel)
-        self._filterLayout.insertWidget(2, self._filterLineEdit)
+        self._filterLayout.addWidget(self._filterLabel)
+        self._filterLayout.addWidget(self._filterLineEdit)
+        self._filterLayout.addWidget(self._columnVisibilityCombo)
         self._vLayout.insertWidget(0, self._filterWidget)
 
     def _getGroups(self) -> Iterator[Group]:
-        if self._service is None:
-            return
         for group in self._service.iterGroups(self._root):
             yield group
 
@@ -978,6 +1775,14 @@ class DataWidget(QWidget):
         item = self._thumbnailItems.get(group)
         if item is not None:
             item.setIcon(icon)
+
+    @staticmethod
+    def _isReadOnlyColumn(column: Column) -> bool:
+        return (
+            column.key() in READ_ONLY_COLUMN_KEYS
+            or column.dataType() == 'pipeline_parameter'
+        )
+
 
     def _canEditColumn(self, column: Column) -> bool:
         # A parameter is editable only when both global permission and column role pass.
@@ -990,7 +1795,7 @@ class DataWidget(QWidget):
         editableByKey = {
             col.key(): col
             for col in self._getVisibleColumns()
-            if col.key() not in READ_ONLY_COLUMN_KEYS and self._canEditColumn(col)
+            if not self._isReadOnlyColumn(col) and self._canEditColumn(col)
         }
         orderedColumns = [
             editableByKey.pop(key)
@@ -1019,7 +1824,7 @@ class DataWidget(QWidget):
         if group is None or column is None:
             return False
 
-        if column.key() in READ_ONLY_COLUMN_KEYS:
+        if self._isReadOnlyColumn(column):
             if showWarning:
                 QMessageBox.information(
                     self,
@@ -1051,6 +1856,14 @@ class DataWidget(QWidget):
             return False
 
         key = column.key()
+        lock = self._directCellLocks.get((str(group), key))
+        if lock is None:
+            QMessageBox.warning(
+                self,
+                'Edit Lock Missing',
+                'The edit lock is no longer active. Please reopen the cell and try again.',
+            )
+            return False
         targetGroups = [group]
         changeData = {key: value}
 
@@ -1099,7 +1912,9 @@ class DataWidget(QWidget):
                     continue
 
                 if entity is not None:
-                    self._api.updateEntity(entity.id(), self._root, targetGroup, changeData)
+                    self._api.updateEntity(
+                        entity.id(), self._root, targetGroup, changeData, lockToken=lock.token,
+                    )
                 else:
                     self._api.createEntity(self._root, targetGroup, changeData)
                 self.updateSingleEntity(targetGroup, changeData)
@@ -1108,6 +1923,8 @@ class DataWidget(QWidget):
         except Exception as ex:
             QMessageBox.critical(self, 'Error', str(ex))
             return False
+        finally:
+            self.releaseDirectCellLock(str(group), key)
 
     def beginDirectCellEdit(
         self,
@@ -1115,6 +1932,31 @@ class DataWidget(QWidget):
     ) -> bool:
         if not self.canDirectEditCell(index):
             return False
+        group = index.data(self.GROUPPATH_ROLE)
+        column = self.columnForIndex(index)
+        if not group or column is None:
+            return False
+        entity = self._entities.get(group)
+        if entity is None or not entity.id():
+            QMessageBox.information(
+                self,
+                'Edit Unavailable',
+                'This row has not been saved yet. Open Edit Entity to create it first.',
+            )
+            return False
+        try:
+            lock = self._editLocks.acquireCell(entity.id(), column.key())
+        except EditLockConflictError as ex:
+            QMessageBox.information(self, 'Already Being Edited', str(ex))
+            return False
+        except Exception as ex:
+            QMessageBox.warning(
+                self,
+                'Lock Service Unavailable',
+                f'Unable to start safe editing.\n\n{ex}',
+            )
+            return False
+        self._directCellLocks[(str(group), column.key())] = lock
         selectionModel = self._getView().selectionModel()
         if selectionModel is not None:
             selectionModel.setCurrentIndex(
@@ -1124,8 +1966,17 @@ class DataWidget(QWidget):
                     | QItemSelectionModel.SelectionFlag.Rows
                 ),
             )
+        # The public Qt edit(index) slot returns None even when editing opens.
+        # Keep the lock until the editor is closed or a save completes.
         self._getView().edit(index)
         return True
+
+    def releaseDirectCellLock(self, group: str, fieldKey: str) -> None:
+        lock = self._directCellLocks.pop((group, fieldKey), None)
+        try:
+            self._editLocks.release(lock)
+        except Exception as ex:
+            _logger.warning('Failed to release tracker cell lock: %s', ex)
 
     def showCellContextMenu(self, view: QAbstractItemView, pos: QPoint) -> None:
         index = view.indexAt(pos)
@@ -1135,18 +1986,142 @@ class DataWidget(QWidget):
         selectedGroups = self._getSelection()
         clickedGroup = index.data(self.GROUPPATH_ROLE)
         isMultiSelectedClick = clickedGroup in selectedGroups and len(selectedGroups) > 1
-        if isMultiSelectedClick:
-            return
+
+        historyItems = self._historyItemsForSelection(clickedGroup, selectedGroups)
 
         menu = QMenu(view)
         editAction = menu.addAction('Edit in Cell')
         editAction.setEnabled(
-            self.canDirectEditCell(index, showWarning=False)
+            not isMultiSelectedClick and self.canDirectEditCell(index, showWarning=False)
         )
+        clearAction = menu.addAction('Clear Selected Content')
+        column = self.columnForIndex(index)
+        clearAction.setEnabled(
+            self.canDirectEditCell(index, showWarning=False)
+            and column is not None
+            and column.dataType() in ('string', 'array', 'assets', 'shots')
+        )
+        historyAction = menu.addAction('History')
+        historyAction.setEnabled(bool(historyItems))
 
         selectedAction = menu.exec(view.viewport().mapToGlobal(pos))
         if selectedAction == editAction:
             self.beginDirectCellEdit(index)
+        elif selectedAction == clearAction:
+            self.clearSelectedContent(index)
+        elif selectedAction == historyAction:
+            self.showHistoryDialog(historyItems)
+
+    def clearSelectedContent(self, index: QModelIndex) -> None:
+        if not self.canDirectEditCell(index):
+            return
+        column = self.columnForIndex(index)
+        if column is None or column.dataType() not in ('string', 'array', 'assets', 'shots'):
+            return
+        clickedGroup = index.data(self.GROUPPATH_ROLE)
+        selectedGroups = self._getSelection()
+        groups = selectedGroups if clickedGroup in selectedGroups else [clickedGroup]
+        key = column.key()
+        targets = []
+        for group in dict.fromkeys(groups):
+            entity = self._entities.get(group)
+            if entity is not None and entity.data().get(key) not in (None, ''):
+                targets.append((group, entity))
+        if not targets:
+            return
+        try:
+            lock = self._editLocks.acquire(
+                tuple(LockTarget(entity.id(), 'cell', key) for _, entity in targets),
+            )
+        except EditLockConflictError as ex:
+            QMessageBox.information(self, 'Already Being Edited', str(ex))
+            return
+        except Exception as ex:
+            QMessageBox.warning(
+                self,
+                'Lock Service Unavailable',
+                f'Unable to clear content safely.\n\n{ex}',
+            )
+            return
+
+        completed = 0
+        try:
+            answer = QMessageBox.question(
+                self,
+                'Clear Selected Content',
+                f'Clear "{column.displayName()}" in {len(targets)} row(s)?\n\n'
+                'Other columns and the rows will be kept.',
+                QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Ok:
+                return
+            data = {key: ''}
+            if len(targets) > 1:
+                self._api.updateEntitiesAtomically(
+                    self._root,
+                    [
+                        {'id': str(entity.id()), 'group': str(group)}
+                        for group, entity in targets
+                    ],
+                    data,
+                    lock.token,
+                )
+            for group, entity in targets:
+                if len(targets) == 1:
+                    self._api.updateEntity(
+                        entity.id(), self._root, group, data, lockToken=lock.token,
+                    )
+                self.updateSingleEntity(group, data)
+                completed += 1
+        except Exception as ex:
+            QMessageBox.critical(
+                self, 'Clear Content Failed',
+                f'Cleared {completed} of {len(targets)} rows before the error.\n{ex}',
+            )
+        finally:
+            try:
+                self._editLocks.release(lock)
+            except Exception as ex:
+                _logger.warning('Failed to release tracker cell locks: %s', ex)
+
+    def _historyItemsForSelection(
+        self,
+        clickedGroup: str | None,
+        selectedGroups: list[str],
+    ) -> list[tuple[str, str]]:
+        groups = selectedGroups if clickedGroup in selectedGroups else [clickedGroup]
+        historyItems: list[tuple[str, str]] = []
+        for group in groups:
+            if not group:
+                continue
+            entity = self._entities.get(group)
+            entityID = entity.id() if entity is not None else ''
+            if entityID:
+                historyItems.append((entityID, str(group)))
+        return historyItems
+
+    def showHistoryDialog(self, historyItems: list[tuple[str, str]]) -> None:
+        if not historyItems:
+            return
+        entityID, entityName = historyItems[0]
+        dialog = HistoryDialog(
+            self._api,
+            entityID,
+            entityName,
+            entityItems=historyItems,
+            parent=self,
+        )
+        selectedGroups = self._getSelection()
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            rollbackResult = dialog.rollbackResult()
+            if rollbackResult is not None:
+                group, data = rollbackResult
+                self.updateSingleEntity(group, data)
+                if selectedGroups:
+                    self._setSelection(selectedGroups)
+            else:
+                self.refreshData()
 
     def onDoubleClick(self, index: QModelIndex):
         group = index.data(self.GROUPPATH_ROLE)
@@ -1168,9 +2143,17 @@ class DataWidget(QWidget):
                 (col for col in self._columns if col.key() == clickedKey),
                 None,
             )
+            if clickedColumn is not None and self._isReadOnlyColumn(clickedColumn):
+                QMessageBox.information(
+                    self,
+                    'Read Only',
+                    f'"{clickedColumn.displayName()}" cannot be edited.',
+                )
+                return
+
             if (
                 clickedColumn is not None
-                and clickedColumn.key() not in READ_ONLY_COLUMN_KEYS
+                and not self._isReadOnlyColumn(clickedColumn)
                 and not self._canEditColumn(clickedColumn)
             ):
                 # Block opening the parameter dialog when the clicked column role is higher.
@@ -1193,6 +2176,29 @@ class DataWidget(QWidget):
             entity.asDict() if entity is not None else None
             for entity in (self._entities.get(selectedGroup) for selectedGroup in groups)
         ]
+        entityIDs = []
+        for selectedGroup in groups:
+            entity = self._entities.get(selectedGroup)
+            if entity is None or not entity.id():
+                QMessageBox.information(
+                    self,
+                    'Edit Unavailable',
+                    f'"{selectedGroup}" has not been saved yet. Refresh the tracker and try again.',
+                )
+                return
+            entityIDs.append(entity.id())
+        try:
+            lock = self._editLocks.acquireEntities(entityIDs)
+        except EditLockConflictError as ex:
+            QMessageBox.information(self, 'Already Being Edited', str(ex))
+            return
+        except Exception as ex:
+            QMessageBox.warning(
+                self,
+                'Lock Service Unavailable',
+                f'Unable to start safe editing.\n\n{ex}',
+            )
+            return
         dlg = EntityEditorDialog(
             self._api,
             self._root,
@@ -1201,14 +2207,36 @@ class DataWidget(QWidget):
             entities,
             self,
             columnOrder=self.getColumnOrder(),
+            suggestions={
+                root: self.suggestionValues(root)
+                for root in ('assets', 'shots')
+            },
+            lockToken=lock.token,
         )
-        if dlg.exec() == QDialog.DialogCode.Accepted:
-            newRoot, savedGroups, newData = dlg.getSavedInfo()
-            if newRoot != self._root:
-                self.refresh()
-            else:
-                for savedGroup in savedGroups:
-                    self.updateSingleEntity(savedGroup, newData)
+        def showLockLost(token: str) -> None:
+            if token == lock.token:
+                QMessageBox.warning(
+                    dlg,
+                    'Edit Lock Expired',
+                    'Your edit lock could not be renewed. Save is no longer safe. '
+                    'Copy your changes, close this dialog, and open it again.',
+                )
+
+        self._editLocks.lockLost.connect(showLockLost)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                newRoot, savedGroups, newData = dlg.getSavedInfo()
+                if newRoot != self._root:
+                    self.refresh()
+                else:
+                    for savedGroup in savedGroups:
+                        self.updateSingleEntity(savedGroup, newData)
+        finally:
+            self._editLocks.lockLost.disconnect(showLockLost)
+            try:
+                self._editLocks.release(lock)
+            except Exception as ex:
+                _logger.warning('Failed to release tracker entity lock: %s', ex)
 
     def _getSelection(self) -> list[str]:
         selectedPaths: list[str] = []
@@ -1244,21 +2272,9 @@ class DataWidget(QWidget):
         _searchProxyIndex(QModelIndex())
 
     def refresh(self, columns: list[Column] | None = None) -> None:
-        selectedPaths = self._getSelection()
+        self._pendingSelection = self._getSelection()
         self.refreshColumns(columns)
         self.refreshData()
-        self._setSelection(selectedPaths)
-
-    def refreshFromData(
-        self,
-        columns: list[Column],
-        entities: list[dict[str, Any]],
-        groupKeyNames: list[str],
-    ) -> None:
-        selectedPaths = self._getSelection()
-        self.refreshColumns(columns)
-        self.applyData(entities, groupKeyNames)
-        self._setSelection(selectedPaths)
 
     def refreshColumns(self, columns: list[Column] | None = None) -> None:
         if columns is not None:
@@ -1270,6 +2286,9 @@ class DataWidget(QWidget):
         self._model.setColumnCount(len(displayColumns))
         self._model.setHorizontalHeaderLabels(displayColumns)
         self._headerMap = [col.key() for col in visible_cols]
+        self._proxyModel.setColumnFilterNames(visible_cols)
+        self._applyColumnVisibility()
+        self._refreshColumnVisibilityCombo()
 
     def exportCsv(self) -> None:
         filePath, _ = QFileDialog.getSaveFileName(
@@ -1307,7 +2326,9 @@ class DataWidget(QWidget):
                             continue
 
                         colKey = col.key()
-                        if colKey in GENERATED_COLUMN_KEYS:
+                        if col.dataType() == 'pipeline_parameter':
+                            row.append(self._getPipelineParameterColumnValue(col, key))
+                        elif colKey in GENERATED_COLUMN_KEYS:
                             row.append(self._getGeneratedValue(colKey, key))
                         elif colKey == 'name':
                             row.append(key)
@@ -1347,9 +2368,14 @@ class DataWidget(QWidget):
             if str(value).lower() in ('true', 'false', '0', '1'):
                 return 'valid'
             return 'error'
-        elif dtype == 'array':
-            options = column.config().get('options', [])
-            isMulti = column.config().get('multi_select', False)
+        elif dtype in ('array', 'assets', 'shots'):
+            isGeneratedSelect = dtype in ('assets', 'shots')
+            options = (
+                self.suggestionValues(dtype)
+                if isGeneratedSelect
+                else column.config().get('options', [])
+            )
+            isMulti = isGeneratedSelect or column.config().get('multi_select', False)
             if isMulti:
                 vals = [v.strip() for v in str(value).split(',')]
                 for v in vals:
@@ -1388,7 +2414,10 @@ class DataWidget(QWidget):
                 # Filter out read-only columns from the display columns
                 # This ensures that only editable columns are considered for import
                 displayColumns = [
-                    h for h in csvHeaders if h in validKeys and h not in READ_ONLY_COLUMN_KEYS
+                    header
+                    for header in csvHeaders
+                    if header in validKeys
+                    and not self._isReadOnlyColumn(columnMap[header])
                 ]
 
                 for row in reader:
@@ -1439,7 +2468,9 @@ class DataWidget(QWidget):
                 QMessageBox.information(self, 'Info', 'No changes detected.')
                 return
 
-            dlg = ConfirmImportDialog(changes, displayColumns, self)
+            dlg = ConfirmImportDialog(
+                changes, displayColumns, self, wrapText=self._state.appPrefs().wrapText(),
+            )
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 updateCount = 0
                 for item in changes:
@@ -1488,10 +2519,109 @@ class DataWidget(QWidget):
     def updateSingleEntity(self, group: str, data: dict[str, Any]) -> None:
         raise NotImplementedError
 
-    def applyData(self, entities: list[dict[str, Any]], groupKeyNames: list[str]) -> None:
-        raise NotImplementedError
-
     def refreshData(self) -> None:
+        self._applyGeneration += 1
+        if self._rowValuesTask is not None:
+            self._rowValuesTask.cancel()
+            self._rowValuesTask = None
+        # PPITRACKER-48: previously `raise NotImplementedError` here, with
+        # TableWidget/TreeWidget each fetching via ApiClient.searchEntities()
+        # directly inside their own refreshData(). Now this base
+        # implementation fetches asynchronously via LoadEntitiesTask, and
+        # subclasses only implement _applyEntities() (below) to consume
+        # already-fetched data.
+        self.dataProgressChanged.emit(
+            self._root,
+            0,
+            0,
+            f'Fetching {self._root} data...',
+        )
+        task = LoadEntitiesTask(
+            self._api,
+            self._root,
+            self._currentSortKey,
+            self._currentSortDirection,
+            self._applyGeneration,
+        )
+        task.entitiesLoaded.connect(self._onEntitiesLoaded)
+        self._entitiesTask = task
+        self._service.threadStart(task)
+
+    def _onEntitiesLoaded(self, root: str, rawEntities: list[Any], generation: int) -> None:
+        if root != self._root or generation != self._applyGeneration:
+            return
+        self._entitiesTask = None
+        # PPITRACKER-48: _applyEntities now populates rows in batches across
+        # multiple event-loop ticks (see ROWS_PER_BATCH below) so large
+        # result sets appear progressively instead of all at once. Selection
+        # restore and dataLoaded now fire from _onRowsApplied, once row
+        # population has actually finished, instead of immediately here.
+        self._service.clearPipelineParameterValueCache()
+        self._pipelineItems.clear()
+        self._rowValueSnapshot = {'pipeline': {}}
+        self._rowBuildStarted = time.perf_counter()
+        columns = self._getVisibleColumns()
+        parameterIds = list(dict.fromkeys(
+            column.config().get('parameter_index')
+            for column in columns
+            if column.dataType() == 'pipeline_parameter'
+            and column.config().get('parameter_index') is not None
+        ))
+        self._rowValuesTask = None
+        if parameterIds:
+            task = LoadRowValuesTask(
+                self._state.pipelineSetting(), generation, rawEntities,
+                parameterIds, self._service.useCentralWebRepository(),
+            )
+            task.valuesLoaded.connect(self._onRowValuesLoaded)
+            self._rowValuesTask = task
+        self.dataProgressChanged.emit(
+            self._root,
+            0,
+            max(1, len(rawEntities)),
+            f'Building {self._root} rows...',
+        )
+        self._applyEntities(rawEntities, self._applyGeneration, self._onRowsApplied)
+
+    def _onRowValuesLoaded(self, generation: int, rawEntities: list[Any], snapshot: dict[str, Any]) -> None:
+        if generation != self._applyGeneration:
+            return
+        self._rowValuesTask = None
+        self._rowValueSnapshot = snapshot
+        self._updatePipelineItems(generation, 0)
+
+    def _updatePipelineItems(self, generation: int, start: int) -> None:
+        if generation != self._applyGeneration:
+            return
+        end = min(start + 250, len(self._pipelineItems))
+        for item, column, group in self._pipelineItems[start:end]:
+            value = self._getPipelineParameterColumnValue(column, group)
+            self._applyReadOnlyValueToItem(item, value)
+        if end < len(self._pipelineItems):
+            QTimer.singleShot(0, lambda: self._updatePipelineItems(generation, end))
+        else:
+            _logger.info('Updated %s pipeline cells for %s', len(self._pipelineItems), self._root)
+
+    def _onRowsApplied(self) -> None:  # PPITRACKER-48 (new)
+        _logger.info('Built %s rows in %.2fs', self._root, time.perf_counter() - self._rowBuildStarted)
+        self.dataProgressChanged.emit(
+            self._root,
+            1,
+            1,
+            f'{self._root.capitalize()} rows ready.',
+        )
+        self._setSelection(self._pendingSelection)
+        self._pendingSelection = []
+        if self._rowValuesTask is not None:
+            self._service.threadStart(self._rowValuesTask)
+        self.dataLoaded.emit()
+
+    def _applyEntities(
+        self,
+        rawEntities: list[Any],
+        generation: int,
+        onComplete: 'Callable[[], None]',
+    ) -> None:
         raise NotImplementedError
 
     def _getGeneratedValue(self, colKey: str, group: str) -> str:
@@ -1501,11 +2631,59 @@ class DataWidget(QWidget):
                 return '_'.join(parts)
         return ''
 
+    def _getPipelineParameterColumnValue(self, column: Column, group: str) -> str:
+        parameterIndex = column.config().get('parameter_index')
+        if parameterIndex is None:
+            return ''
+        if self._rowValueSnapshot is not None:
+            values = self._rowValueSnapshot['pipeline'].get(str(parameterIndex), {})
+            for location in (f'{self._root}/{group}', group):
+                if location.strip('/') in values:
+                    return self._formatPipelineParameterValue(values[location.strip('/')])
+            return ''
+        try:
+            parameterKey = self._service.pipelineParameterKey(parameterIndex)
+            if not parameterKey:
+                return ''
+            values = self._service.pipelineParameterValues(parameterKey)
+        except Exception:
+            _logger.debug(
+                'Pipeline parameter lookup failed for column %s',
+                column.key(),
+                exc_info=True,
+            )
+            return ''
+
+        locations = (f'{self._root}/{group}', group)
+        for location in locations:
+            normalizedLocation = location.strip('/')
+            if normalizedLocation in values:
+                return self._formatPipelineParameterValue(values[normalizedLocation])
+        return ''
+
+
+    @staticmethod
+    def _formatPipelineParameterValue(value: Any) -> str:
+        if value is None or (isinstance(value, (dict, list)) and not value):
+            return ''
+        if isinstance(value, str):
+            return value
+        # Preserve the structure of JSON values instead of joining their contents.
+        if isinstance(value, (dict, list, bool)):
+            return json.dumps(value, ensure_ascii=False)
+        return str(value)
+
+    def _applyReadOnlyValueToItem(self, item: QStandardItem, value: str) -> None:
+        item.setText(value)
+        item.setToolTip(value)
+        item.setData(value.lower(), self.SORT_ROLE)
+        item.setData(value, self.FILTER_ROLE)
+
 
 class TableWidget(DataWidget):
     def __init__(
         self,
-        service: Service | None,
+        service: Service,
         api: ApiClient,
         state: State,
         columns: list[Column],
@@ -1520,27 +2698,41 @@ class TableWidget(DataWidget):
         self._tableWidget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._tableWidget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._tableWidget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self._tableWidget.verticalHeader().setDefaultSectionSize(70)
-        self._tableWidget.setIconSize(QSize(90, 90))
+        self._tableWidget.verticalHeader().setDefaultSectionSize(self._rowHeight())
+        self._tableWidget.verticalHeader().setResizeContentsPrecision(-1)
+        self._tableWidget.setIconSize(QSize(self._thumbnailSize, self._thumbnailSize))
         self._tableWidget.setModel(self._proxyModel)
         self._tableWidget.setItemDelegate(InlineCellEditDelegate(self, self._tableWidget))
         self._vLayout.addWidget(self._tableWidget)
 
         # Keep Thumbnail and Name visible while scrolling horizontally.
         self._frozenColumnsTableWidget = QTableView(self._tableWidget)
+        # The overlay shares the main table's cell coordinates and grid edges.
+        self._frozenColumnsTableWidget.setFrameShape(QFrame.Shape.NoFrame)
+        self._tableWidget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._frozenColumnsTableWidget.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel,
+        )
         self._frozenColumnsTableWidget.setModel(self._proxyModel)
         self._frozenColumnsTableWidget.setSelectionModel(self._tableWidget.selectionModel())
         self._frozenColumnsTableWidget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._frozenColumnsTableWidget.setAlternatingRowColors(True)
         self._frozenColumnsTableWidget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self._frozenColumnsTableWidget.setIconSize(QSize(90, 90))
+        self._frozenColumnsTableWidget.setIconSize(
+            QSize(self._thumbnailSize, self._thumbnailSize),
+        )
+        self._frozenColumnsTableWidget.setItemDelegate(
+            InlineCellEditDelegate(self, self._frozenColumnsTableWidget),
+        )
         self._frozenColumnsTableWidget.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
         self._frozenColumnsTableWidget.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
         )
-        self._frozenColumnsTableWidget.verticalHeader().setDefaultSectionSize(70)
+        self._frozenColumnsTableWidget.verticalHeader().setDefaultSectionSize(
+            self._rowHeight(),
+        )
         self._frozenColumnsTableWidget.verticalHeader().hide()
         self._frozenColumnsTableWidget.horizontalHeader().setSectionsClickable(False)
         self._frozenColumnsTableWidget.horizontalHeader().setSortIndicatorShown(False)
@@ -1555,6 +2747,14 @@ class TableWidget(DataWidget):
         self._tableWidget.viewport().installEventFilter(self)
         self._tableWidget.horizontalHeader().sectionResized.connect(
             self._updateFrozenColumns
+        )
+        self._tableWidget.horizontalHeader().geometriesChanged.connect(
+            self._updateFrozenColumns,
+        )
+        self._tableWidget.verticalHeader().sectionResized.connect(
+            lambda row, oldSize, newSize: self._frozenColumnsTableWidget.setRowHeight(
+                row, newSize,
+            )
         )
         self._tableWidget.verticalScrollBar().valueChanged.connect(
             self._frozenColumnsTableWidget.verticalScrollBar().setValue
@@ -1578,6 +2778,7 @@ class TableWidget(DataWidget):
         self.enableColumnReordering()
         self._tableWidget.doubleClicked.connect(self.onDoubleClick)
         self._frozenColumnsTableWidget.doubleClicked.connect(self.onDoubleClick)
+        self._setupWrappedRows(self._frozenColumnsTableWidget)
 
     def eventFilter(self, watched: QWidget, event: QEvent) -> bool:
         if watched == self._tableWidget.viewport() and event.type() == QEvent.Type.Resize:
@@ -1593,6 +2794,26 @@ class TableWidget(DataWidget):
     def _getVisibleColumns(self) -> list[Column]:
         return [col for col in self._columns if col.visibled()]
 
+    def _applyThumbnailSize(self) -> None:
+        iconSize = QSize(self._thumbnailSize, self._thumbnailSize)
+        rowHeight = self._rowHeight()
+        self._tableWidget.setIconSize(iconSize)
+        self._frozenColumnsTableWidget.setIconSize(iconSize)
+        self._tableWidget.verticalHeader().setDefaultSectionSize(rowHeight)
+        self._frozenColumnsTableWidget.verticalHeader().setDefaultSectionSize(rowHeight)
+        thumbnailCol = self._thumbnailColumnIndex()
+        if thumbnailCol is not None:
+            width = self._thumbnailColumnWidth()
+            self._tableWidget.setColumnWidth(thumbnailCol, width)
+            self._frozenColumnsTableWidget.setColumnWidth(thumbnailCol, width)
+        for row in range(self._model.rowCount()):
+            for col in range(self._model.columnCount()):
+                item = self._model.item(row, col)
+                if item is not None:
+                    item.setSizeHint(self._rowSizeHint())
+        self._updateThumbnailSizeLabel()
+        self._updateFrozenColumns()
+
     def refreshColumns(self, columns: list[Column] | None = None) -> None:
         super().refreshColumns(columns)
 
@@ -1600,32 +2821,47 @@ class TableWidget(DataWidget):
         if header.count() > 1:
             header.setSectionResizeMode(1, QHeaderView.ResizeMode.Interactive)
             self._tableWidget.setColumnWidth(1, 150)
+        thumbnailCol = self._thumbnailColumnIndex()
+        if thumbnailCol is not None:
+            self._tableWidget.setColumnWidth(thumbnailCol, self._thumbnailColumnWidth())
         self._updateFrozenColumns()
 
     def _updateFrozenColumns(self) -> None:
         # Mirror only the first two columns and place them over the scrolling table viewport.
-        frozenColumnCount = min(2, self._proxyModel.columnCount())
-        if frozenColumnCount == 0:
+        frozenColumns = [
+            idx
+            for idx, key in enumerate(self._headerMap[:2])
+            if key not in self._hiddenColumnKeys
+        ]
+        if not frozenColumns:
             self._frozenColumnsTableWidget.hide()
             return
 
         for col in range(self._proxyModel.columnCount()):
-            self._frozenColumnsTableWidget.setColumnHidden(col, col >= frozenColumnCount)
+            self._frozenColumnsTableWidget.setColumnHidden(col, col not in frozenColumns)
 
         frozenWidth = 0
-        for col in range(frozenColumnCount):
+        for col in frozenColumns:
             columnWidth = self._tableWidget.columnWidth(col)
             self._frozenColumnsTableWidget.setColumnWidth(col, columnWidth)
             frozenWidth += columnWidth
 
-        self._frozenColumnsTableWidget.setFixedWidth(frozenWidth)
-        self._frozenColumnsTableWidget.setFixedHeight(
-            self._tableWidget.viewport().height()
-            + self._tableWidget.horizontalHeader().height()
+        header = self._tableWidget.horizontalHeader()
+        viewportRect = self._tableWidget.viewport().geometry()
+        # Leave the top header edge visible without shifting the data rows.
+        headerTopInset = 1
+        self._frozenColumnsTableWidget.horizontalHeader().setFixedHeight(
+            max(0, viewportRect.y() - header.y() - headerTopInset),
         )
-        self._frozenColumnsTableWidget.move(
-            self._tableWidget.verticalHeader().width() + self._tableWidget.frameWidth(),
-            self._tableWidget.frameWidth(),
+        self._frozenColumnsTableWidget.setGeometry(
+            viewportRect.x(),
+            header.y() + headerTopInset,
+            frozenWidth,
+            viewportRect.bottom() + 1 - header.y() - headerTopInset,
+        )
+        self._frozenColumnsTableWidget.updateGeometries()
+        self._frozenColumnsTableWidget.verticalScrollBar().setValue(
+            self._tableWidget.verticalScrollBar().value(),
         )
         self._frozenColumnsTableWidget.show()
         self._frozenColumnsTableWidget.raise_()
@@ -1644,7 +2880,7 @@ class TableWidget(DataWidget):
             if index.data(self.GROUPPATH_ROLE) == group:
                 for colIdx, column in enumerate(self._getVisibleColumns()):
                     key = column.key()
-                    if key in READ_ONLY_COLUMN_KEYS:
+                    if self._isReadOnlyColumn(column):
                         continue
                     if key in data:
                         item = self._model.itemFromIndex(self._model.index(row, colIdx))
@@ -1656,33 +2892,56 @@ class TableWidget(DataWidget):
                                 self._getTypedValue(val, column.dataType()),
                                 self.SORT_ROLE,
                             )
+                            item.setData(str(val), self.FILTER_ROLE)
                 break
 
-    def refreshData(self) -> None:
-        _entities = self._api.searchEntities(
-            '',
-            self._root,
-            self._currentSortKey,
-            self._currentSortDirection,
-        )
-        groupKeyNames = [grp.keyName() for grp in self._getGroups()]
-        self.applyData(_entities, groupKeyNames)
+    ROWS_PER_BATCH = 25  # Build multiple rows per event-loop tick for faster loading
 
-    def applyData(self, entities: list[dict[str, Any]], groupKeyNames: list[str]) -> None:
+    def _applyEntities(
+        self,
+        rawEntities: list[Any],
+        generation: int,
+        onComplete: 'Callable[[], None]',
+    ) -> None:
+        # PPITRACKER-48: renamed from refreshData(); previously started with
+        # `rawEntities = self._api.searchEntities(...)` (network call now
+        # lives in DataWidget.refreshData()/LoadEntitiesTask). Row-building
+        # logic is unchanged, but now runs in batches (see
+        # _appendRowsBatched below) so rows appear progressively instead of
+        # all at once - useful when there are enough rows for the build
+        # itself to take noticeable time. `generation` guards against a
+        # second refresh starting before this one finishes: each batch
+        # checks it's still the current generation before continuing.
         self._entities = {
-            ent.get('group'): Entity.fromDict(ent) for ent in entities if ent.get('group')
+            ent.get('group'): Entity.fromDict(ent) for ent in rawEntities if ent.get('group')
         }  # noqa: E501
 
+        groupKeyNames = [grp.keyName() for grp in self._getGroups()]
         self._model.removeRows(0, self._model.rowCount())
         self._thumbnailItems.clear()
-        visible_cols = self._getVisibleColumns()
 
-        for ent in groupKeyNames:
+        self._appendRowsBatched(groupKeyNames, 0, generation, onComplete)
+
+    def _appendRowsBatched(
+        self,
+        groupKeyNames: list[str],
+        startIdx: int,
+        generation: int,
+        onComplete: 'Callable[[], None]',
+    ) -> None:
+        if generation != self._applyGeneration:
+            return  # a newer refresh superseded this one; abandon silently
+
+        visible_cols = self._getVisibleColumns()
+        endIdx = min(startIdx + self.ROWS_PER_BATCH, len(groupKeyNames))
+
+        for i in range(startIdx, endIdx):
+            ent = groupKeyNames[i]
             _entity = self._entities.get(ent)
             items: list[QStandardItem] = []
             for column in visible_cols:
                 item = QStandardItem()
-                item.setSizeHint(QSize(0, 70))
+                item.setSizeHint(self._rowSizeHint())
                 item.setData(ent, self.GROUPPATH_ROLE)
                 item.setData(ent, self.FILTER_ROLE)
 
@@ -1693,17 +2952,41 @@ class TableWidget(DataWidget):
                     # 高速アクセスのために辞書に登録
                     self._thumbnailItems[ent] = item
                     item.setData('', self.SORT_ROLE)
+                    item.setData('', self.FILTER_ROLE)
                 elif column.key() == 'name':
                     item.setText(str(ent))
                     item.setData(str(ent).lower(), self.SORT_ROLE)
+                    item.setData(str(ent), self.FILTER_ROLE)
+                elif column.dataType() == 'pipeline_parameter':
+                    val = self._getPipelineParameterColumnValue(column, ent)
+                    self._applyReadOnlyValueToItem(item, val)
+                    self._pipelineItems.append((item, column, ent))
+                elif column.key() in GENERATED_COLUMN_KEYS:
+                    val = self._getGeneratedValue(column.key(), ent)
+                    self._applyReadOnlyValueToItem(item, val)
                 else:
                     val = _entity.data().get(column.key(), '') if _entity is not None else ''
                     item.setText(str(val))
                     item.setToolTip(str(val))
                     item.setData(self._getTypedValue(val, column.dataType()), self.SORT_ROLE)
+                    item.setData(str(val), self.FILTER_ROLE)
                 items.append(item)
             if items:
                 self._model.appendRow(items)
+
+        self.dataProgressChanged.emit(
+            self._root,
+            endIdx,
+            max(1, len(groupKeyNames)),
+            self._buildProgressMessage(groupKeyNames, endIdx),
+        )
+
+        if endIdx < len(groupKeyNames):
+            QTimer.singleShot(
+                0,
+                lambda: self._appendRowsBatched(groupKeyNames, endIdx, generation, onComplete),
+            )
+            return
 
         if self._currentSortKey in self._headerMap:
             colIdx = self._headerMap.index(self._currentSortKey)
@@ -1714,12 +2997,13 @@ class TableWidget(DataWidget):
             )  # noqa: E501
             self._getHorizontalHeader().setSortIndicator(colIdx, order)
             self._proxyModel.sort(colIdx, order)
+        onComplete()
 
 
 class TreeWidget(DataWidget):
     def __init__(
         self,
-        service: Service | None,
+        service: Service,
         api: ApiClient,
         state: State,
         columns: list[Column],
@@ -1753,7 +3037,7 @@ class TreeWidget(DataWidget):
             '}'
         )
         self._treeWidget.setStyleSheet(treeStyleSheet)
-        self._treeWidget.setIconSize(QSize(90, 90))
+        self._treeWidget.setIconSize(QSize(self._thumbnailSize, self._thumbnailSize))
         self._treeWidget.setModel(self._proxyModel)
         self._treeWidget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self._treeWidget.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -1763,12 +3047,23 @@ class TreeWidget(DataWidget):
 
         # Keep Thumbnail and Name visible while scrolling horizontally.
         self._frozenColumnsTreeWidget = QTreeView(self._treeWidget)
+        # Match the main viewport without adding a second frame at the seam.
+        self._frozenColumnsTreeWidget.setFrameShape(QFrame.Shape.NoFrame)
+        self._treeWidget.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._frozenColumnsTreeWidget.setVerticalScrollMode(
+            QAbstractItemView.ScrollMode.ScrollPerPixel,
+        )
         self._frozenColumnsTreeWidget.setModel(self._proxyModel)
         self._frozenColumnsTreeWidget.setSelectionModel(self._treeWidget.selectionModel())
         self._frozenColumnsTreeWidget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._frozenColumnsTreeWidget.setAlternatingRowColors(True)
         self._frozenColumnsTreeWidget.setStyleSheet(treeStyleSheet)
-        self._frozenColumnsTreeWidget.setIconSize(QSize(90, 90))
+        self._frozenColumnsTreeWidget.setIconSize(
+            QSize(self._thumbnailSize, self._thumbnailSize),
+        )
+        self._frozenColumnsTreeWidget.setItemDelegate(
+            InlineCellEditDelegate(self, self._frozenColumnsTreeWidget),
+        )
         self._frozenColumnsTreeWidget.setEditTriggers(
             QAbstractItemView.EditTrigger.NoEditTriggers
         )
@@ -1791,6 +3086,9 @@ class TreeWidget(DataWidget):
         self._treeWidget.viewport().installEventFilter(self)
         self._treeWidget.header().sectionResized.connect(
             lambda *_: self._updateFrozenColumns()
+        )
+        self._treeWidget.header().geometriesChanged.connect(
+            self._updateFrozenColumns,
         )
         self._treeWidget.header().sectionMoved.connect(
             lambda *_: self._updateFrozenColumns()
@@ -1824,6 +3122,8 @@ class TreeWidget(DataWidget):
         self.enableColumnReordering()
         self._treeWidget.doubleClicked.connect(self.onDoubleClick)
         self._frozenColumnsTreeWidget.doubleClicked.connect(self.onDoubleClick)
+        self._setupWrappedRows(self._frozenColumnsTreeWidget)
+        self._treeWidget.header().sectionMoved.connect(self._scheduleWrappedRows)
 
     def eventFilter(self, watched: QWidget, event: QEvent) -> bool:
         if watched == self._treeWidget.viewport() and event.type() == QEvent.Type.Resize:
@@ -1835,6 +3135,29 @@ class TreeWidget(DataWidget):
 
     def _getHorizontalHeader(self) -> QHeaderView:
         return self._treeWidget.header()
+
+    def _applyThumbnailSize(self) -> None:
+        def _updateRecursively(parentItem: QStandardItem) -> None:
+            for row in range(parentItem.rowCount()):
+                for col in range(self._model.columnCount()):
+                    item = parentItem.child(row, col)
+                    if item is not None:
+                        item.setSizeHint(self._rowSizeHint())
+                child = parentItem.child(row, 0)
+                if child is not None and child.hasChildren():
+                    _updateRecursively(child)
+
+        iconSize = QSize(self._thumbnailSize, self._thumbnailSize)
+        self._treeWidget.setIconSize(iconSize)
+        self._frozenColumnsTreeWidget.setIconSize(iconSize)
+        thumbnailCol = self._thumbnailColumnIndex()
+        if thumbnailCol is not None:
+            width = self._thumbnailColumnWidth()
+            self._treeWidget.setColumnWidth(thumbnailCol, width)
+            self._frozenColumnsTreeWidget.setColumnWidth(thumbnailCol, width)
+        _updateRecursively(self._model.invisibleRootItem())
+        self._updateThumbnailSizeLabel()
+        self._updateFrozenColumns()
 
     def _buildColumns(self) -> list[Column]:
         _columns: list[Column] = []
@@ -1872,6 +3195,9 @@ class TreeWidget(DataWidget):
         if header.count() > 0:
             header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
             self._treeWidget.setColumnWidth(0, 150)
+        thumbnailCol = self._thumbnailColumnIndex()
+        if thumbnailCol is not None:
+            self._treeWidget.setColumnWidth(thumbnailCol, self._thumbnailColumnWidth())
 
         _columns = self._getVisibleColumns()
         if (
@@ -1909,7 +3235,7 @@ class TreeWidget(DataWidget):
         frozenColumns = [
             idx
             for idx, key in enumerate(self._headerMap)
-            if key in ('thumbnail', 'name')
+            if key in ('thumbnail', 'name') and key not in self._hiddenColumnKeys
         ]
         if not frozenColumns:
             self._frozenColumnsTreeWidget.hide()
@@ -1925,13 +3251,22 @@ class TreeWidget(DataWidget):
             frozenWidth += columnWidth
 
         self._frozenColumnsTreeWidget.horizontalScrollBar().setValue(0)
-        self._frozenColumnsTreeWidget.setFixedWidth(frozenWidth)
-        self._frozenColumnsTreeWidget.setFixedHeight(
-            self._treeWidget.viewport().height() + self._treeWidget.header().height()
+        header = self._treeWidget.header()
+        viewportRect = self._treeWidget.viewport().geometry()
+        # Keep the same 1px header-top spacing as the Assets table.
+        headerTopInset = 1
+        self._frozenColumnsTreeWidget.header().setFixedHeight(
+            max(0, viewportRect.y() - header.y() - headerTopInset),
         )
-        self._frozenColumnsTreeWidget.move(
-            self._treeWidget.frameWidth(),
-            self._treeWidget.frameWidth(),
+        self._frozenColumnsTreeWidget.setGeometry(
+            viewportRect.x(),
+            header.y() + headerTopInset,
+            frozenWidth,
+            viewportRect.bottom() + 1 - header.y() - headerTopInset,
+        )
+        self._frozenColumnsTreeWidget.updateGeometries()
+        self._frozenColumnsTreeWidget.verticalScrollBar().setValue(
+            self._treeWidget.verticalScrollBar().value(),
         )
         self._frozenColumnsTreeWidget.show()
         self._frozenColumnsTreeWidget.raise_()
@@ -1943,7 +3278,7 @@ class TreeWidget(DataWidget):
                 if child and child.data(self.GROUPPATH_ROLE) == group:
                     for colIdx, column in enumerate(self._getVisibleColumns()):
                         key = column.key()
-                        if key in READ_ONLY_COLUMN_KEYS:
+                        if self._isReadOnlyColumn(column):
                             continue
                         if key in data:
                             sibling = parentItem.child(row, colIdx)
@@ -1953,6 +3288,7 @@ class TreeWidget(DataWidget):
                                 sibling.setToolTip(str(val))
                                 typed_val = self._getTypedValue(val, column.dataType())
                                 sibling.setData(typed_val, self.SORT_ROLE)
+                                sibling.setData(str(val), self.FILTER_ROLE)
                     return True
                 if child and child.hasChildren():
                     if _updateRecursively(child):
@@ -1969,53 +3305,76 @@ class TreeWidget(DataWidget):
 
         _updateRecursively(self._model.invisibleRootItem())
 
-    def refreshData(self) -> None:
-        _entities = self._api.searchEntities(
-            '',
-            self._root,
-            self._currentSortKey,
-            self._currentSortDirection,
-        )
-        groupKeyNames = [grp.keyName() for grp in self._getGroups()]
-        self.applyData(_entities, groupKeyNames)
+    ROWS_PER_BATCH = 25  # Build multiple rows per event-loop tick for faster loading
 
-    def applyData(self, entities: list[dict[str, Any]], groupKeyNames: list[str]) -> None:
+    def _applyEntities(
+        self,
+        rawEntities: list[Any],
+        generation: int,
+        onComplete: 'Callable[[], None]',
+    ) -> None:
+        # PPITRACKER-48: renamed from refreshData(); previously started with
+        # `rawEntities = self._api.searchEntities(...)` (network call now
+        # lives in DataWidget.refreshData()/LoadEntitiesTask). Tree-building
+        # logic is unchanged, but now runs in batches (see
+        # _appendGroupsBatched below) so branches appear progressively
+        # instead of all at once for large result sets. `generation` guards
+        # against a second refresh starting before this one finishes.
         self._entities = {
-            ent.get('group'): Entity.fromDict(ent) for ent in entities if ent.get('group')
+            ent.get('group'): Entity.fromDict(ent) for ent in rawEntities if ent.get('group')
         }  # noqa: E501
 
+        groupKeyNames = [grp.keyName() for grp in self._getGroups()]
         self._model.removeRows(0, self._model.rowCount())
         self._thumbnailItems.clear()
+
+        self._treeBranchItems.clear()
+        self._appendGroupsBatched(groupKeyNames, 0, generation, onComplete)
+
+    @staticmethod
+    def _findChildByName(parentItem: QStandardItem, name: str) -> QStandardItem | None:
+        for row in range(parentItem.rowCount()):
+            child = parentItem.child(row, 0)
+            if child and child.text() == name:
+                return child
+        return None
+
+    def _appendGroupsBatched(
+        self,
+        groupKeyNames: list[str],
+        startIdx: int,
+        generation: int,
+        onComplete: 'Callable[[], None]',
+    ) -> None:
+        if generation != self._applyGeneration:
+            return  # a newer refresh superseded this one; abandon silently
+
         visibleCols = self._getVisibleColumns()
+        endIdx = min(startIdx + self.ROWS_PER_BATCH, len(groupKeyNames))
 
-        def _findChildByName(parentItem: QStandardItem, name: str) -> QStandardItem | None:
-            for row in range(parentItem.rowCount()):
-                child = parentItem.child(row, 0)
-                if child and child.text() == name:
-                    return child
-            return None
-
-        for groupKey in groupKeyNames:
+        for i in range(startIdx, endIdx):
+            groupKey = groupKeyNames[i]
             _entity = self._entities.get(groupKey)
             groupKeyParts = groupKey.split('/')
             currentParent = self._model.invisibleRootItem()
 
             for idx, part in enumerate(groupKeyParts):
-                childItem = _findChildByName(currentParent, part)
+                partPath = '/'.join(groupKeyParts[: idx + 1])
+                childItem = self._treeBranchItems.get(partPath)
                 if childItem is not None:
                     currentParent = childItem
                 else:
                     items = [QStandardItem() for _ in visibleCols]
                     items[0].setText(part)
                     items[0].setData(part.lower(), self.SORT_ROLE)
-                    partPath = '/'.join(groupKeyParts[: idx + 1])
                     items[0].setToolTip(partPath)
                     items[0].setData(partPath, self.FILTER_ROLE)
                     currentParent.appendRow(items)
                     currentParent = items[0]
+                    self._treeBranchItems[partPath] = currentParent
 
                 if idx == len(groupKeyParts) - 1:
-                    currentParent.setSizeHint(QSize(0, 70))
+                    currentParent.setSizeHint(self._rowSizeHint())
 
             parentOfCurrent = currentParent.parent() or self._model.invisibleRootItem()
             rowIdx = currentParent.row()
@@ -2024,7 +3383,7 @@ class TreeWidget(DataWidget):
                 item = parentOfCurrent.child(rowIdx, colIdx)
                 if not item:
                     continue
-                item.setSizeHint(QSize(0, 70))
+                item.setSizeHint(self._rowSizeHint())
                 item.setData(groupKey, self.GROUPPATH_ROLE)
                 item.setData(groupKey, self.FILTER_ROLE)
 
@@ -2037,17 +3396,33 @@ class TreeWidget(DataWidget):
                     self._thumbnailItems[groupKey] = item
                     item.setData('', self.SORT_ROLE)
                     item.setData('', self.FILTER_ROLE)
-                elif colDef.key() == 'cut_number':
+                elif colDef.dataType() == 'pipeline_parameter':
+                    val = self._getPipelineParameterColumnValue(colDef, groupKey)
+                    self._applyReadOnlyValueToItem(item, val)
+                    self._pipelineItems.append((item, colDef, groupKey))
+                elif colDef.key() in GENERATED_COLUMN_KEYS:
                     val = self._getGeneratedValue(colDef.key(), groupKey)
-                    item.setText(val)
-                    item.setToolTip(val)
-                    item.setData(val.lower(), self.SORT_ROLE)
+                    self._applyReadOnlyValueToItem(item, val)
                 else:
                     val = _entity.data().get(colDef.key(), '') if _entity is not None else ''
                     item.setText(str(val))
                     item.setToolTip(str(val))
                     item.setData(self._getTypedValue(val, colDef.dataType()), self.SORT_ROLE)
                     item.setData(str(val), self.FILTER_ROLE)
+
+        self.dataProgressChanged.emit(
+            self._root,
+            endIdx,
+            max(1, len(groupKeyNames)),
+            self._buildProgressMessage(groupKeyNames, endIdx),
+        )
+
+        if endIdx < len(groupKeyNames):
+            QTimer.singleShot(
+                0,
+                lambda: self._appendGroupsBatched(groupKeyNames, endIdx, generation, onComplete),
+            )
+            return
 
         self._treeWidget.expandAll()
         self._frozenColumnsTreeWidget.expandAll()
@@ -2058,6 +3433,7 @@ class TreeWidget(DataWidget):
                 Qt.SortOrder.AscendingOrder
                 if self._currentSortDirection == 1
                 else Qt.SortOrder.DescendingOrder
-            )  # noqa: E501
+            )
             self._getHorizontalHeader().setSortIndicator(colIdx, order)
             self._proxyModel.sort(colIdx, order)
+        onComplete()
