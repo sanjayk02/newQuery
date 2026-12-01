@@ -3005,16 +3005,16 @@ class TableWidget(DataWidget):
 
 
 class ShotsTreeView(QTreeView):
+    DIVIDER_COLOR = QColor('#708295')
+
     def drawRow(
         self, painter: QPainter, option: QStyleOptionViewItem, index: QModelIndex,
     ) -> None:
         super().drawRow(painter, option, index)
 
-        # Use the same style-provided grid color as the Assets table.
-        gridColor = self.style().styleHint(QStyle.StyleHint.SH_Table_GridLineColor, option, self)
         header = self.header()
         painter.save()
-        painter.setPen(QColor.fromRgba(gridColor & 0xFFFFFFFF))
+        painter.setPen(self.DIVIDER_COLOR)
         for column in range(header.count()):
             if header.isSectionHidden(column):
                 continue
