@@ -1,0 +1,8 @@
+Hi Kobayashi,
+
+I checked the local Central Web Docker configuration. The backend is configured to use the MongoDB account central30_dev_ro.
+
+The lock request failed when attempting to update tracker_edit_lock_guard in the central30 database. Could you please confirm whether this account is read-only and advise which account or isolated test environment I should use for testing the lock feature?
+
+Best regards,
+Sanjay
