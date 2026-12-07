@@ -3102,6 +3102,116 @@ class ShotsTreeView(QTreeView):
         painter.restore()
 
 
+class StickyShotParents(QWidget):
+    def __init__(self, tree: QTreeView) -> None:
+        super().__init__(tree)
+        self._tree = tree
+        self._parents: list[QPersistentModelIndex] = []
+        self._buttons: list[QPushButton] = []
+        self._rows = QVBoxLayout(self)
+        self._rows.setContentsMargins(0, 0, 0, 0)
+        self._rows.setSpacing(0)
+        self.hide()
+
+        self._updateTimer = QTimer(self)
+        self._updateTimer.setSingleShot(True)
+        self._updateTimer.timeout.connect(self._updateRows)
+        scrollBar = tree.verticalScrollBar()
+        for signal in (
+            scrollBar.valueChanged, scrollBar.rangeChanged, tree.expanded, tree.collapsed,
+        ):
+            signal.connect(self.scheduleUpdate)
+        model = tree.model()
+        for signal in (
+            model.modelReset, model.layoutChanged, model.rowsInserted,
+            model.rowsRemoved, model.dataChanged,
+        ):
+            signal.connect(self.scheduleUpdate)
+
+    def scheduleUpdate(self) -> None:
+        if not self._updateTimer.isActive():
+            self._updateTimer.start(0)
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Wheel:
+            QApplication.sendEvent(self._tree.viewport(), event)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _pinnedRows(self) -> list[tuple[QModelIndex, int]]:
+        tree = self._tree
+        index = tree.indexAt(QPoint(0, 0)).parent()
+        parents = []
+        while index.isValid() and index != tree.rootIndex():
+            if tree.visualRect(index).top() < 0:
+                parents.append(index)
+            index = index.parent()
+
+        rows = []
+        height = 0
+        for parent in reversed(parents):
+            rowHeight = tree.rowHeight(parent)
+            if height + rowHeight >= tree.viewport().height():
+                break
+            rows.append((parent, rowHeight))
+            height += rowHeight
+        return rows
+
+    def _updateRows(self) -> None:
+        tree = self._tree
+        viewport = tree.viewport().geometry()
+        rows = self._pinnedRows()
+        self._parents = [QPersistentModelIndex(parent) for parent, _ in rows]
+        for depth, (parent, rowHeight) in enumerate(rows):
+            if depth == len(self._buttons):
+                button = QPushButton(self)
+                button.setCursor(Qt.CursorShape.PointingHandCursor)
+                button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                button.installEventFilter(self)
+                padding = (depth + 1) * tree.indentation()
+                button.setStyleSheet(
+                    'QPushButton { text-align: left; padding: 0; '
+                    f'padding-left: {padding}px; '
+                    'background-color: palette(button); color: palette(text); '
+                    'border: 0; border-bottom: 1px solid palette(mid); }'
+                    'QPushButton:hover, QPushButton:focus { background-color: palette(mid); }'
+                )
+                button.clicked.connect(lambda checked=False, row=depth: self._jumpToParent(row))
+                self._rows.addWidget(button)
+                self._buttons.append(button)
+            button = self._buttons[depth]
+            button.setText(str(parent.data()).replace('&', '&&'))
+            button.setFixedHeight(rowHeight)
+            button.show()
+        for button in self._buttons[len(self._parents):]:
+            button.hide()
+        height = sum(rowHeight for _, rowHeight in rows)
+        self.setGeometry(viewport.x(), viewport.y(), viewport.width(), height)
+        self.setVisible(bool(self._parents))
+        self.raise_()
+
+    def _jumpToParent(self, row: int) -> None:
+        target = QModelIndex(self._parents[row])
+        if not target.isValid():
+            return
+
+        tree = self._tree
+        horizontal = tree.horizontalScrollBar()
+        offset = horizontal.value()
+        tree.scrollTo(target, QAbstractItemView.ScrollHint.PositionAtTop)
+        horizontal.setValue(offset)
+
+        # Moving the target below the overlay can bring another branch into the top row.
+        vertical = tree.verticalScrollBar()
+        while vertical.value() > vertical.minimum():
+            height = sum(rowHeight for _, rowHeight in self._pinnedRows())
+            adjustment = height - tree.visualRect(target).top()
+            if adjustment <= 0:
+                break
+            vertical.setValue(vertical.value() - adjustment)
+        self.scheduleUpdate()
+
+
 class TreeWidget(DataWidget):
     def __init__(
         self,
@@ -3185,6 +3295,7 @@ class TreeWidget(DataWidget):
         self._frozenColumnsTreeWidget.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
+        self._stickyParents = StickyShotParents(self._treeWidget)
         self._treeWidget.viewport().installEventFilter(self)
         self._treeWidget.header().sectionResized.connect(
             lambda *_: self._updateFrozenColumns()
@@ -3338,6 +3449,7 @@ class TreeWidget(DataWidget):
             frozenHeader.blockSignals(False)
 
     def _updateFrozenColumns(self) -> None:
+        self._stickyParents.scheduleUpdate()
         self._syncFrozenColumnVisualOrder()
         frozenColumns = [
             idx
@@ -3377,6 +3489,7 @@ class TreeWidget(DataWidget):
         )
         self._frozenColumnsTreeWidget.show()
         self._frozenColumnsTreeWidget.raise_()
+        self._stickyParents.raise_()
 
     def updateSingleEntity(self, group: str, data: dict[str, Any]) -> None:
         def _updateRecursively(parentItem: QStandardItem):
