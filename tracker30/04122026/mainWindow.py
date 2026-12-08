@@ -3103,9 +3103,10 @@ class ShotsTreeView(QTreeView):
 
 
 class StickyShotParents(QWidget):
-    def __init__(self, tree: QTreeView) -> None:
+    def __init__(self, tree: QTreeView, frozenTree: QTreeView) -> None:
         super().__init__(tree)
         self._tree = tree
+        self._frozenTree = frozenTree
         self._parents: list[QPersistentModelIndex] = []
         self._buttons: list[QPushButton] = []
         self._rows = QVBoxLayout(self)
@@ -3168,18 +3169,26 @@ class StickyShotParents(QWidget):
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
                 button.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
                 button.installEventFilter(self)
-                padding = (depth + 1) * tree.indentation()
-                button.setStyleSheet(
-                    'QPushButton { text-align: left; padding: 0; '
-                    f'padding-left: {padding}px; '
-                    'background-color: palette(button); color: palette(text); '
-                    'border: 0; border-bottom: 1px solid palette(mid); }'
-                    'QPushButton:hover, QPushButton:focus { background-color: palette(mid); }'
-                )
                 button.clicked.connect(lambda checked=False, row=depth: self._jumpToParent(row))
                 self._rows.addWidget(button)
                 self._buttons.append(button)
             button = self._buttons[depth]
+            labelTree = self._frozenTree
+            if labelTree.isHidden() or labelTree.isColumnHidden(parent.column()):
+                labelTree = tree
+            labelRect = labelTree.visualRect(parent)
+            labelX = labelTree.viewport().mapTo(tree, labelRect.topLeft()).x()
+            textMargin = tree.style().pixelMetric(QStyle.PixelMetric.PM_FocusFrameHMargin) + 1
+            padding = max(0, labelX - viewport.x() + textMargin)
+            style = (
+                'QPushButton { text-align: left; padding: 0; '
+                f'padding-left: {padding}px; '
+                'background: palette(base); color: palette(text); border-image: none; '
+                'border: 0; border-bottom: 1px solid palette(mid); }'
+                'QPushButton:hover, QPushButton:focus { background: palette(mid); }'
+            )
+            if button.styleSheet() != style:
+                button.setStyleSheet(style)
             button.setText(str(parent.data()).replace('&', '&&'))
             button.setFixedHeight(rowHeight)
             button.show()
@@ -3295,7 +3304,7 @@ class TreeWidget(DataWidget):
         self._frozenColumnsTreeWidget.setVerticalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff
         )
-        self._stickyParents = StickyShotParents(self._treeWidget)
+        self._stickyParents = StickyShotParents(self._treeWidget, self._frozenColumnsTreeWidget)
         self._treeWidget.viewport().installEventFilter(self)
         self._treeWidget.header().sectionResized.connect(
             lambda *_: self._updateFrozenColumns()
