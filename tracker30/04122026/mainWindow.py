@@ -3184,7 +3184,7 @@ class StickyShotParents(QWidget):
                 'QPushButton { text-align: left; padding: 0; '
                 f'padding-left: {padding}px; '
                 'background: palette(base); color: palette(text); border-image: none; '
-                'border: 0; border-bottom: 1px solid palette(mid); }'
+                'border: 0; border-radius: 0px; border-bottom: 1px solid palette(mid); }'
                 'QPushButton:hover, QPushButton:focus { background: palette(mid); }'
             )
             if button.styleSheet() != style:
