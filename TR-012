@@ -1,0 +1,11 @@
+Hi, I’ve been assigned TR-012 and would like to confirm my understanding before I start.
+
+My understanding is that we’ll add a Settings menu to the Tracker’s Shots and Assets pages. Tracker will read the available phases and components from the current project’s Pipeline Settings. Users can then choose which phases, components, and columns to display. Tracker will save those choices as the project default and apply them when the page is reopened.
+
+For example, Project A’s Shots page could show the Lighting phase and its Status column, while Project B’s Shots page could show the Animation phase with a Status column for each selected component. Anyone who opens the same page in the same project would see the same default view.
+
+Could you confirm a few details?
+1. Are these shared project defaults? Should each project save separate settings for Shots and Assets?
+2. What should each page show before any settings have been saved?
+3. Should the Shots CSV export use the same saved column choices as the Shots page under TR-007? Does the same rule apply to the Assets CSV export?
+To keep the page fast, I suggest fetching component details only for the saved selections when the page opens. Does that fit what you have in mind?
