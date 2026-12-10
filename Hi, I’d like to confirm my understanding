@@ -1,0 +1,6 @@
+Hi, I’d like to confirm my understanding of the PPI Breakdown task before I start.
+
+When a user opens Column Manager → Edit Column and selects Array as the data type, I’ll add two radio buttons near the Options (if array) field. These buttons let the user choose which list of options the project will show.
+1. Global — All projects using this setting share one list. For example, if the Status options are To Do, In Progress, and Done, users in those projects see the same three choices. If the shared list changes, those projects see the updated choices.
+2. Project-specific — The current project can have its own list. For example, Project A could use To Do and Done, while Project B uses all three choices. Changing Project A’s list would only affect Project A.
+Is this how you want it to work? One detail I’d like to confirm is whether Project A can add a new status, such as On Hold, or only choose which existing global statuses to show.
