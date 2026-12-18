@@ -16,6 +16,7 @@ from ppui.PySide.QtWidgets import (
     QDialog,
     QFormLayout,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMessageBox,
@@ -796,6 +797,9 @@ class ColumnListDialog(QDialog):
         self.table.setHorizontalHeaderLabels(
             ['Name', 'Key', 'Type', 'Scope', 'Visible', 'System', 'Role']
         )
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(80)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
