@@ -108,10 +108,14 @@ from .entityEditorDialog import (
     WidePopupComboBox,
 )
 from .editLockManager import EditLock, EditLockManager, LockTarget
+from .recentEditWarning import excludeOwnRecentChanges, recentFieldChanges
 from .filterHistory import FilterHistoryButton
 from .historyDialog import HistoryDialog
 from .roleManagerDialog import RoleManagerDialog
-from .service import LoadRowValuesTask, LoadThumbnailPathsTask, LoadThumbnailTask, Service, ThreadPool, ThumbnailPaths
+from .service import (
+    LoadRowValuesTask, LoadThumbnailPathsTask, LoadThumbnailTask, Service, ThreadPool,
+    ThumbnailPaths,
+)
 from .state import State
 from .tableData import Column, Entity, DataRepository
 from .ui.mainWindow import Ui_MainWindow
@@ -235,6 +239,22 @@ class InlineCellEditDelegate(WrapTextDelegate):
     def __init__(self, owner: 'DataWidget', view: QTableView | QTreeView) -> None:
         super().__init__(view)
         self._owner = owner
+
+    def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex) -> None:
+        super().initStyleOption(option, index)
+        value = option.text.lower()
+        if value not in ('true', 'false', '1', '0'):
+            return
+        column = self._owner.columnForIndex(index)
+        if column is None or column.dataType() != 'bool':
+            return
+
+        # Draw the indicator without making the model item user-checkable.
+        option.text = ''
+        option.features |= QStyleOptionViewItem.ViewItemFeature.HasCheckIndicator
+        option.checkState = (
+            Qt.CheckState.Checked if value in ('true', '1') else Qt.CheckState.Unchecked
+        )
 
     def _cellWidth(self, index: QModelIndex) -> int:
         if isinstance(self._view, QTableView):
@@ -1857,7 +1877,6 @@ class DataWidget(QWidget):
             or column.dataType() == 'pipeline_parameter'
         )
 
-
     def _canEditColumn(self, column: Column) -> bool:
         # A parameter is editable only when both global permission and column role pass.
         return (
@@ -2019,7 +2038,9 @@ class DataWidget(QWidget):
             )
             return False
         try:
-            lock = self._editLocks.acquireCell(entity.id(), column.key())
+            # Direct cell editing also reserves the entire entity. This keeps
+            # the lock scope consistent with the full Edit Entity dialog.
+            lock = self._editLocks.acquireEntities([entity.id()])
         except EditLockConflictError as ex:
             QMessageBox.information(self, 'Already Being Edited', str(ex))
             return False
@@ -2029,6 +2050,20 @@ class DataWidget(QWidget):
                 'Lock Service Unavailable',
                 f'Unable to start safe editing.\n\n{ex}',
             )
+            return False
+        try:
+            fresh, changes = self._recentEditsForGroup(str(group), entity)
+            if not self._confirmRecentChanges(str(group), changes, {column.key()}):
+                self._editLocks.release(lock)
+                return False
+            self._entities[group] = Entity.fromDict(fresh)
+            self.updateSingleEntity(str(group), fresh.get('data', {}))
+        except Exception as ex:
+            try:
+                self._editLocks.release(lock)
+            except Exception:
+                _logger.exception('Could not release lock after refresh failure')
+            QMessageBox.warning(self, 'Unable to Check Recent Changes', str(ex))
             return False
         self._directCellLocks[(str(group), column.key())] = lock
         selectionModel = self._getView().selectionModel()
@@ -2052,6 +2087,33 @@ class DataWidget(QWidget):
             self._editLocks.release(lock)
         except Exception as ex:
             _logger.warning('Failed to release tracker cell lock: %s', ex)
+
+    def _recentEditsForGroup(
+        self, group: str, entity: Entity,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        fresh = self._api.getLatestEntityForEdit(self._root, group, entity.id())
+        history = self._api.getHistory(entity.id(), raiseErrors=True) or []
+        changes = recentFieldChanges(fresh.get('data') or {}, history)
+        user, studio = self._api.editHistoryIdentity()
+        return fresh, excludeOwnRecentChanges(changes, user, studio)
+
+    def _confirmRecentChanges(
+        self, group: str, changes: dict[str, Any], fieldKeys: set[str] | None = None,
+    ) -> bool:
+        relevant = [(key, info) for key, info in changes.items()
+                    if fieldKeys is None or key in fieldKeys]
+        if not relevant:
+            return True
+        names = {column.key(): column.displayName() for column in self._columns}
+        lines = [f"{names.get(key, key)}: {info['user']} ({info['studio']}) at {info['time']}\n"
+                 f"Latest value: {info['value']}" for key, info in relevant]
+        return QMessageBox.question(
+            self, 'Recently Edited',
+            f'Changes to {group} in the last five minutes:\n\n' + '\n\n'.join(lines)
+            + '\n\nContinue editing?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
 
     def showCellContextMenu(self, view: QAbstractItemView, pos: QPoint) -> None:
         index = view.indexAt(pos)
@@ -2276,6 +2338,23 @@ class DataWidget(QWidget):
                 f'Unable to start safe editing.\n\n{ex}',
             )
             return
+        try:
+            refreshed = []
+            for selectedGroup in groups:
+                entity = self._entities[selectedGroup]
+                fresh, changes = self._recentEditsForGroup(selectedGroup, entity)
+                if not self._confirmRecentChanges(selectedGroup, changes):
+                    self._editLocks.release(lock)
+                    return
+                refreshed.append(fresh)
+            entities = refreshed
+        except Exception as ex:
+            try:
+                self._editLocks.release(lock)
+            except Exception:
+                _logger.exception('Could not release lock after refresh failure')
+            QMessageBox.warning(self, 'Unable to Check Recent Changes', str(ex))
+            return
         dlg = EntityEditorDialog(
             self._api,
             self._root,
@@ -2290,6 +2369,7 @@ class DataWidget(QWidget):
             },
             lockToken=lock.token,
         )
+
         def showLockLost(token: str) -> None:
             if token == lock.token:
                 QMessageBox.warning(
@@ -2672,7 +2752,9 @@ class DataWidget(QWidget):
         )
         self._applyEntities(rawEntities, self._applyGeneration, self._onRowsApplied)
 
-    def _onRowValuesLoaded(self, generation: int, rawEntities: list[Any], snapshot: dict[str, Any]) -> None:
+    def _onRowValuesLoaded(
+        self, generation: int, rawEntities: list[Any], snapshot: dict[str, Any],
+    ) -> None:
         if generation != self._applyGeneration:
             return
         self._rowValuesTask = None
@@ -2692,7 +2774,9 @@ class DataWidget(QWidget):
             _logger.info('Updated %s pipeline cells for %s', len(self._pipelineItems), self._root)
 
     def _onRowsApplied(self) -> None:  # PPITRACKER-48 (new)
-        _logger.info('Built %s rows in %.2fs', self._root, time.perf_counter() - self._rowBuildStarted)
+        _logger.info(
+            'Built %s rows in %.2fs', self._root, time.perf_counter() - self._rowBuildStarted,
+        )
         self.dataProgressChanged.emit(
             self._root,
             1,
@@ -2749,7 +2833,6 @@ class DataWidget(QWidget):
             if normalizedLocation in values:
                 return self._formatPipelineParameterValue(values[normalizedLocation])
         return ''
-
 
     @staticmethod
     def _formatPipelineParameterValue(value: Any) -> str:
